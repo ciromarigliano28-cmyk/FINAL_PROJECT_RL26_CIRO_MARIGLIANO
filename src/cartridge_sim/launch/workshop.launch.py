@@ -2,6 +2,7 @@
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -11,7 +12,14 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     world = LaunchConfiguration('world')
     gz_args = LaunchConfiguration('gz_args')
+    slam = LaunchConfiguration('slam')
+    command_topic = LaunchConfiguration('command_topic')
     return LaunchDescription([
+        DeclareLaunchArgument('command_topic', default_value='/carrier/cmd_vel'),
+        DeclareLaunchArgument(
+            'slam', default_value='false',
+            description='Start SLAM Toolbox in mapping mode.',
+        ),
         DeclareLaunchArgument(
             'world',
             default_value=PathJoinSubstitution([
@@ -39,7 +47,20 @@ def generate_launch_description():
                 '/carrier/scan@sensor_msgs/msg/LaserScan[ignition.msgs.LaserScan',
                 '/carrier/tf@tf2_msgs/msg/TFMessage[ignition.msgs.Pose_V',
             ],
-            remappings=[('/carrier/tf', '/tf')],
+            remappings=[
+                ('/carrier/tf', '/tf'),
+                ('/carrier/cmd_vel', command_topic),
+            ],
+            output='screen',
+        ),
+        Node(
+            condition=IfCondition(slam),
+            package='slam_toolbox',
+            executable='async_slam_toolbox_node',
+            name='slam_toolbox',
+            parameters=[PathJoinSubstitution([
+                FindPackageShare('cartridge_sim'), 'config', 'slam.yaml',
+            ])],
             output='screen',
         ),
         Node(

@@ -10,8 +10,9 @@ mobile robot back at its base.
 
 The workshop runs in Gazebo with a differential-drive carrier, a two-slot tray,
 and a simulated 2D LiDAR. The spent cartridge is staged in the machine and the
-spare is fixed to the tray for the drive test. The arm, grasping, autonomous
-navigation and mission coordination are planned.
+spare is fixed to the tray for drive tests. The carrier can build a map,
+localize with AMCL and navigate around the storage island. Visual docking,
+the arm, grasping and mission coordination are planned.
 
 ## Setup from a clean machine
 
@@ -37,12 +38,14 @@ root-level access to the host.
 
 ### 2. Obtain the source and build the image
 
-Extract the project archive into a directory of your choice and open a terminal
-at its root. That directory contains this README, `ros2_docker/` and `src/`.
-The GitHub clone command will be added when the repository is published.
+Install Git with `sudo apt-get install git` if needed. While the repository is
+private, clone with a GitHub account that has access.
 
 ```bash
-cd ros2_docker
+mkdir -p ~/Desktop
+cd ~/Desktop
+git clone https://github.com/ciromarigliano28-cmyk/FINAL_PROJECT_RL26_CIRO_MARIGLIANO.git collaborative_cartridge_replacement
+cd collaborative_cartridge_replacement/ros2_docker
 ./docker_build_image.sh collaborative_cartridge_replacement
 ```
 
@@ -134,6 +137,89 @@ After editing an existing symlink-installed SDF or launch file, restart the
 launch to load the changes. Rebuild the workspace for compiled changes or new
 installed files. Rebuild the image after Dockerfile changes.
 
+## Mapping with SLAM Toolbox
+
+Stop the previous launch before starting another simulation mode.
+
+```bash
+ros2 launch cartridge_sim workshop.launch.py slam:=true
+```
+
+In RViz, switch **Fixed Frame** to `map` and add **Map** on `/map`. Use
+**Transient Local** durability if opening RViz after the map was published.
+Keep the LaserScan display to compare the live returns with the map.
+
+In a second shell in the same container, install the keyboard node if missing
+(`sudo apt-get update` followed by
+`sudo apt-get install -y ros-humble-teleop-twist-keyboard`), then run:
+
+```bash
+ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args \
+  -r cmd_vel:=/carrier/cmd_vel -p speed:=0.15 -p turn:=0.4
+```
+
+Use `i` to move forward, `j` or `l` to turn, and `k` to stop. Drive around
+the island with clearance and stop before switching focus. Wheel spin against
+an obstacle can introduce odometry drift and duplicate wall contours. The
+DiffDrive plugin uses an empirically calibrated wheel separation of 0.65 m
+against the 0.72 m geometric wheel spacing. The side guard makes the station
+visible at the LiDAR's scan height of 0.82 m.
+
+Once the map covers the workshop and the carrier is stopped, save it while
+SLAM is still running. Use a separate name to preserve the reference map:
+
+```bash
+mkdir -p ~/ros2_ws/src/cartridge_sim/maps
+ros2 run nav2_map_server map_saver_cli \
+  -f ~/ros2_ws/src/cartridge_sim/maps/workshop_remap
+```
+
+The saver writes a YAML file and PGM image. The included `workshop_slam` map is
+used by default. `workshop_baseline` predates the side guard, and
+`workshop_guard_odom` is the diagnostic map generated with scan matching off.
+
+## Localization and autonomous navigation
+
+Stop SLAM and the keyboard node. Start the launch that loads the reference map,
+runs AMCL and starts the Nav2 planner and controller:
+
+```bash
+ros2 launch cartridge_sim navigation.launch.py
+```
+
+For AMCL alone, use `ros2 launch cartridge_sim localization.launch.py`.
+That launch also accepts `map:=/absolute/path/to/map.yaml`.
+
+1. Open RViz with `rviz2 --ros-args -p use_sim_time:=true`. Set **Fixed Frame**
+   to `map` and add **Map** on `/map` and **Path** on `/plan`.
+2. After each fresh launch, use **2D Pose Estimate** near `(0, 0)`, pointing
+   along positive map X toward the island. AMCL uses this initial estimate
+   to publish `map → odom`. The map can already be visible before that
+   transform is available.
+3. Wait for `ros2 lifecycle get /bt_navigator` to report `active [3]`.
+   Check that the LiDAR returns align with the map before sending a goal.
+
+From a second container shell, send the verified goal beyond the island:
+
+```bash
+ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
+  '{pose: {header: {frame_id: map}, pose: {position: {x: 4.6, y: 0.0}, orientation: {w: 1.0}}}}' \
+  --feedback
+```
+
+The carrier should follow the planned detour around the island. In the
+verified run, it reported `SUCCEEDED` after 37.5 s of simulation time with
+zero recoveries. The last reported position was `(4.526, 0.128) m`, about
+0.15 m from the requested goal and within the 0.20 m position tolerance.
+Verify physical motion in Gazebo and decreasing distance in the action
+feedback as well as the final status.
+
+AMCL, the map server and Nav2 use simulation time. The tested configuration
+uses `map` for both costmaps and for recovery behavior. If the path appears
+but the carrier stays still, check the controller log for TF errors and check
+`map → base_link` with
+`ros2 run tf2_ros tf2_echo map base_link --ros-args -p use_sim_time:=true`.
+
 ## Design and verification sequence
 
 | Step | Course topics and evidence |
@@ -147,4 +233,5 @@ installed files. Rebuild the image after Dockerfile changes.
 
 On the development PC, simulation time advanced on `/clock`, the carrier moved
 forward on command, and RViz displayed LiDAR returns using the odometry and
-sensor transforms. SLAM and navigation have yet to be exercised.
+sensor transforms. The mapping, AMCL and navigation workflow was exercised
+on the development PC.
