@@ -62,9 +62,13 @@ RUN apt-get update && apt-get install -y ros-humble-xacro \
     ros-humble-navigation2 \
     ros-humble-nav2-bringup \
     ros-humble-slam-toolbox \
+    ros-humble-teleop-twist-keyboard \
     ros-humble-controller-manager \
     ros-humble-ros2-control \
     ros-humble-usb-cam \
+    ros-humble-cv-bridge \
+    python3-opencv \
+    python3-numpy \
     ros-humble-ros2-controllers \
     ros-humble-ign-ros2-control \
     ros-humble-joint-state-publisher

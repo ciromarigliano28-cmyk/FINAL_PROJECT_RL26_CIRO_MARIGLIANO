@@ -11,8 +11,9 @@ mobile robot back at its base.
 The workshop runs in Gazebo with a differential-drive carrier, a two-slot tray,
 and a simulated 2D LiDAR. The spent cartridge is staged in the machine and the
 spare is fixed to the tray for drive tests. The carrier can build a map,
-localize with AMCL and navigate around the storage island. Visual docking,
-the arm, grasping and mission coordination are planned.
+localize with AMCL and navigate around the storage island. Markerless visual docking and recovery after an injected interruption
+of pose estimates have been demonstrated in Gazebo. Arm integration, grasping
+and mission coordination are pending.
 
 ## Setup from a clean machine
 
@@ -71,19 +72,60 @@ networking, X11 access and a privileged container.
 Inside the container, run `ls /home/user/ros2_ws/src`. The expected entry is
 `cartridge_sim`. This confirms the project source is visible in the workspace.
 
-To build and launch the workshop:
+From the container shell, build the workspace and run the automated docking demo:
 
 ```bash
 cd /home/user/ros2_ws
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install
-source install/setup.bash
-ros2 launch cartridge_sim workshop.launch.py
+export ROS_DOMAIN_ID=42
+export IGN_PARTITION=cartridge_docking_ciro
+colcon build --symlink-install --packages-select cartridge_sim &&
+  source install/setup.bash &&
+  ros2 launch cartridge_sim dock_trial.launch.py
 ```
 
-`colcon` installs the package, including the world and launch file. Sourcing
-the workspace makes the package visible to ROS 2. The launch starts Gazebo and
-the bridge for simulation time, drive commands, odometry, LiDAR and TF.
+This starts Gazebo, AMCL, Nav2, markerless perception, pose validation and RViz.
+The trial initializes AMCL at the default spawn and sends the Nav2 approach
+goal at (4.6, 0.0) in the map frame. After Nav2 succeeds, the camera guides
+the last stretch. The carrier stops and confirms five fresh estimates after
+settling within 7 cm of the visual target and 4 degrees of its heading.
+Look for `Dock trial PASS: Docking reached visual tolerances`. The simulator
+stays open for inspection. Press Ctrl+C to stop it.
+
+| Launch argument | Effect |
+| --- | --- |
+| `rviz_profile:=minimal` | Grid and map. Default for the automated trial. |
+| `rviz_profile:=debug` | Adds LiDAR and the Nav2 path. Enable Docking overlay manually. |
+| `rviz_profile:=full` | Opens the debug displays with the annotated camera enabled. Use minimal if rendering stalls. |
+| `rviz:=false` | Runs without RViz. |
+| `inject_loss:=true` | Withholds target estimates from the controller for 1.4 s during approach. Default is false. |
+
+For the recovery test, stop the previous launch and run:
+
+```bash
+ros2 launch cartridge_sim dock_trial.launch.py inject_loss:=true
+```
+
+Expect `Visual target stale`, then `Visual target recovered`, then
+`Dock trial PASS`. This validates stop and resume when estimates are
+interrupted. Recovery of a rib that physically leaves the image remains
+an open test. In the recorded recovery run, the final residual relative to
+the Gazebo exchange bay was about 4.8 cm forward, 0.5 cm left and +2.5 degrees
+in yaw. Compute the residual by subtracting `Exchange error` from
+`Exchange goal` after converting meters and centimeters consistently.
+
+If RViz resets repeatedly with `Detected jump back in time`, use
+`ros2 topic info /clock` to check that there is one publisher. Run only one
+simulation launch in this ROS domain and Gazebo partition. Apply both
+environment variables in every container shell used for the demo.
+
+## Workshop and sensor checks
+
+Stop the docking trial before starting the workshop alone:
+
+```bash
+ros2 launch cartridge_sim workshop.launch.py
+```
 
 ### 4. Check the result
 
@@ -95,6 +137,8 @@ cd ~/Desktop/collaborative_cartridge_replacement/ros2_docker
 cd /home/user/ros2_ws
 source /opt/ros/humble/setup.bash
 source install/setup.bash
+export ROS_DOMAIN_ID=42
+export IGN_PARTITION=cartridge_docking_ciro
 ros2 topic echo /clock --once
 ```
 
@@ -149,9 +193,7 @@ In RViz, switch **Fixed Frame** to `map` and add **Map** on `/map`. Use
 **Transient Local** durability if opening RViz after the map was published.
 Keep the LaserScan display to compare the live returns with the map.
 
-In a second shell in the same container, install the keyboard node if missing
-(`sudo apt-get update` followed by
-`sudo apt-get install -y ros-humble-teleop-twist-keyboard`), then run:
+In a second shell in the same container, run:
 
 ```bash
 ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args \

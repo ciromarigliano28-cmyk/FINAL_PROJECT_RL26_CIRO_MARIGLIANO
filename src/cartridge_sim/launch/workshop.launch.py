@@ -54,6 +54,28 @@ def generate_launch_description():
             output='screen',
         ),
         Node(
+            package='ros_gz_bridge',
+            executable='parameter_bridge',
+            name='dock_camera_bridge',
+            arguments=[
+                '/carrier/dock_camera/image_raw@sensor_msgs/msg/Image[ignition.msgs.Image',
+                '/carrier/dock_camera/camera_info@sensor_msgs/msg/CameraInfo[ignition.msgs.CameraInfo',
+            ],
+            parameters=[{'override_frame_id': 'carrier/base_link/dock_camera'}],
+            output='screen',
+        ),
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name='carrier_dock_camera_transform',
+            arguments=[
+                '--x', '0.38', '--z', '0.43',
+                '--roll', '-1.57079632679', '--yaw', '-1.57079632679',
+                '--frame-id', 'base_link',
+                '--child-frame-id', 'carrier/base_link/dock_camera',
+            ],
+        ),
+        Node(
             condition=IfCondition(slam),
             package='slam_toolbox',
             executable='async_slam_toolbox_node',
