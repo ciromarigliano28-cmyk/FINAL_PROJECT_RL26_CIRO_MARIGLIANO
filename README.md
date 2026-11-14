@@ -262,6 +262,46 @@ but the carrier stays still, check the controller log for TF errors and check
 `map → base_link` with
 `ros2 run tf2_ros tf2_echo map base_link --ros-args -p use_sim_time:=true`.
 
+## Run visual docking manually
+
+Stop any running simulation launch, then start navigation, perception and
+pose validation from the container:
+
+```bash
+cd ~/ros2_ws
+source install/setup.bash
+export ROS_DOMAIN_ID=42
+export IGN_PARTITION=cartridge_docking_ciro
+ros2 launch cartridge_sim dock_perception.launch.py validate_pose:=true rviz_profile:=minimal
+```
+
+In RViz, use **2D Pose Estimate** near (0, 0), facing positive map X.
+In a second shell in the same container, source the workspace and set
+`ROS_DOMAIN_ID=42` and `IGN_PARTITION=cartridge_docking_ciro` as above.
+Wait for `ros2 lifecycle get /bt_navigator` to report `active [3]`, then
+send the approach goal:
+
+```bash
+ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
+  '{pose: {header: {frame_id: map}, pose: {position: {x: 4.6, y: 0.0}, orientation: {w: 1.0}}}}' \
+  --feedback
+```
+
+After Nav2 reports `SUCCEEDED` and the carrier has stopped, check that the
+perception node publishes a target, then start the visual controller:
+
+```bash
+ros2 topic echo /carrier/dock/exchange_goal --once
+ros2 run cartridge_sim visual_dock.py --ros-args -p use_sim_time:=true
+```
+
+Keep teleop and further Nav2 goals idle while the controller commands
+`/cmd_vel`. The controller reports `Docking reached visual tolerances`
+after confirming the final pose. With the carrier stopped, inspect
+`Exchange goal` and `Exchange error` in the launch terminal to check the
+residual against Gazebo. To inspect the detected ribs in RViz, add an Image
+display on `/carrier/dock/overlay` with Best Effort reliability.
+
 ## Design and verification sequence
 
 | Step | Course topics and evidence |
