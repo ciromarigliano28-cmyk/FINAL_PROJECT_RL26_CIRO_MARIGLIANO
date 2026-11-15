@@ -64,6 +64,7 @@ RUN apt-get update && apt-get install -y ros-humble-xacro \
     ros-humble-slam-toolbox \
     ros-humble-teleop-twist-keyboard \
     ros-humble-controller-manager \
+    ros-humble-kdl-parser \
     ros-humble-ros2-control \
     ros-humble-usb-cam \
     ros-humble-cv-bridge \

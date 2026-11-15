@@ -1,0 +1,90 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="workshop_iiwa">
+  <xacro:arg name="command_interface" default="position"/>
+  <xacro:arg name="open_gripper" default="false"/>
+  <xacro:arg name="use_sim" default="true"/>
+  <xacro:include filename="$(find iiwa_description)/urdf/iiwa.urdf.xacro"/>
+  <xacro:include filename="$(find iiwa_description)/ros2_control/iiwa.r2c_hardware.xacro"/>
+
+  <!-- Gazebo anchors to the special URDF world link through the fixed root joint.
+       Keep spawn at the world origin. The mount offset is applied here once. -->
+  <link name="world"/>
+  <xacro:iiwa parent="world" prefix="iiwa_">
+    <origin xyz="3.5 0.15 0.70" rpy="0 0 0"/>
+  </xacro:iiwa>
+  <xacro:macro name="gripper_box" params="name xyz size">
+    <visual name="${name}">
+      <origin xyz="${xyz}"/>
+      <geometry><box size="${size}"/></geometry>
+      <material name="gripper_gray"><color rgba="0.18 0.21 0.24 1"/></material>
+    </visual>
+    <collision name="${name}">
+      <origin xyz="${xyz}"/>
+      <geometry><box size="${size}"/></geometry>
+    </collision>
+  </xacro:macro>
+
+  <xacro:macro name="gripper_finger" params="side center direction">
+    <link name="iiwa_${side}_finger">
+      <inertial>
+        <mass value="0.01"/>
+        <inertia ixx="0.0000042" ixy="0" ixz="0" iyy="0.0000046" iyz="0" izz="0.0000006"/>
+      </inertial>
+      <xacro:gripper_box name="${side}_finger" xyz="0 0 0" size="0.024 0.012 0.070"/>
+    </link>
+    <joint name="iiwa_${side}_finger_joint" type="prismatic">
+      <parent link="iiwa_open_gripper"/>
+      <child link="iiwa_${side}_finger"/>
+      <origin xyz="0 ${center} 0.065"/>
+      <axis xyz="0 ${direction} 0"/>
+      <limit lower="0.0" upper="0.012" effort="10" velocity="0.01"/>
+      <dynamics damping="1.0"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:macro name="gripper_joint_interface" params="side">
+    <joint name="iiwa_${side}_finger_joint">
+      <command_interface name="effort"/>
+      <state_interface name="position"><param name="initial_value">0.0</param></state_interface>
+      <state_interface name="velocity"/>
+      <state_interface name="effort"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:if value="$(arg open_gripper)">
+    <link name="iiwa_open_gripper">
+      <inertial>
+        <origin xyz="0 0 0.0316667"/>
+        <mass value="0.18"/>
+        <inertia ixx="0.0001524" ixy="0" ixz="0" iyy="0.0001208" iyz="0" izz="0.0000996"/>
+      </inertial>
+      <xacro:gripper_box name="palm" xyz="0 0 0.015" size="0.042 0.072 0.030"/>
+    </link>
+    <joint name="iiwa_open_gripper_mount" type="fixed">
+      <parent link="iiwa_tool0"/>
+      <child link="iiwa_open_gripper"/>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </joint>
+    <xacro:gripper_finger side="upper" center="-0.031" direction="1"/>
+    <xacro:gripper_finger side="lower" center="0.031" direction="-1"/>
+    <ros2_control name="WorkshopGripper" type="system">
+      <hardware><plugin>ign_ros2_control/IgnitionSystem</plugin></hardware>
+      <xacro:gripper_joint_interface side="upper"/>
+      <xacro:gripper_joint_interface side="lower"/>
+    </ros2_control>
+  </xacro:if>
+
+  <xacro:iiwa_r2c_hardware name="WorkshopIiwa" prefix="iiwa_"
+      command_interface="$(arg command_interface)" robot_ip="" robot_port=""
+      initial_positions_file="$(find cartridge_sim)/config/iiwa_initial_positions.yaml"/>
+  <gazebo>
+    <plugin filename="ign_ros2_control-system" name="ign_ros2_control::IgnitionROS2ControlPlugin">
+      <ros>
+        <namespace>/iiwa</namespace>
+      </ros>
+      <!-- Fortress resolves the parameter node relative to the plugin namespace. -->
+      <robot_param_node>robot_state_publisher</robot_param_node>
+      <parameters>$(find cartridge_sim)/config/iiwa_mount_controllers.yaml</parameters>
+    </plugin>
+  </gazebo>
+</robot>

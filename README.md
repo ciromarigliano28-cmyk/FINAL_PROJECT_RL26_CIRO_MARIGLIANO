@@ -8,12 +8,17 @@ mobile robot back at its base.
 
 ## Current milestone
 
-The workshop runs in Gazebo with a differential-drive carrier, a two-slot tray,
-and a simulated 2D LiDAR. The spent cartridge is staged in the machine and the
-spare is fixed to the tray for drive tests. The carrier can build a map,
-localize with AMCL and navigate around the storage island. Markerless visual docking and recovery after an injected interruption
-of pose estimates have been demonstrated in Gazebo. Arm integration, grasping
-and mission coordination are pending.
+The carrier previously demonstrated mapping, AMCL, Nav2 and markerless
+docking, including recovery from interrupted vision estimates. The fixed iiwa
+now approaches the machine, grips the spent cartridge and pulls it
+horizontally along the guides in Gazebo. The automated 160 mm trial moved the
+cartridge 155.82 mm. Extraction beyond the guide support, transfer and
+reinsertion are future milestones.
+
+The machine and seated cartridge moved 250 mm in world +Y for arm reach.
+The existing navigation map describes the earlier workshop geometry. The
+mapping, navigation and docking procedures below are retained for the later
+integration check. See [the milestone handoff](INTEGRATION_NOTES.md).
 
 ## Setup from a clean machine
 
@@ -69,8 +74,9 @@ directory. The script mounts it at `/home/user/ros2_ws/src`, so edits made
 there inside the container persist on the host. The course script uses host
 networking, X11 access and a privileged container.
 
-Inside the container, run `ls /home/user/ros2_ws/src`. The expected entry is
-`cartridge_sim`. This confirms the project source is visible in the workspace.
+Inside the container, run `ls /home/user/ros2_ws/src`. The workspace contains
+`cartridge_sim` and the included `ros2_iiwa_description` directory. ROS 2
+identifies the latter as package `iiwa_description`.
 
 From the container shell, build the workspace and run the automated docking demo:
 
@@ -301,6 +307,203 @@ after confirming the final pose. With the carrier stopped, inspect
 `Exchange goal` and `Exchange error` in the launch terminal to check the
 residual against Gazebo. To inspect the detected ribs in RViz, add an Image
 display on `/carrier/dock/overlay` with Best Effort reliability.
+
+## Fixed iiwa and horizontal cartridge extraction
+
+### Run the automated trial
+
+Use the Docker setup above. Build the image from the updated Dockerfile on a
+clean machine. The iiwa description, meshes and upstream revision are included
+under [src/ros2_iiwa_description](src/ros2_iiwa_description/UPSTREAM.md).
+Inside the running container:
+
+```bash
+cd /home/user/ros2_ws
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=42
+export IGN_PARTITION=cartridge_docking_ciro
+colcon build --symlink-install --packages-select iiwa_description cartridge_sim
+source install/setup.bash
+ros2 launch cartridge_sim machine_extraction_trial.launch.py \
+  extraction_distance_mm:=160.0 extraction_kp:=18.0
+```
+
+The launch starts the workshop and mounts the iiwa, activates the effort
+controller and gripper, moves to pregrasp, and advances 80 mm to the handle.
+It closes the fingers to 10 mm and 6 mm, switches to direct force commands,
+and applies `[0.40, 0.60]` N followed by `[0.90, 1.10]` N. Once the
+measurement node has paired a cartridge pose and TCP transform, it requests
+the horizontal pull. Look for `Extraction extension IK validated: 30
+waypoints`, `Extraction arm result`, and the final `dY cartridge`,
+`dY TCP` and `relative drift` readings. Gazebo stays open for inspection.
+Stop the launch before repeating a trial.
+
+The extraction distance defaults to 32 mm and accepts values up to 160 mm.
+The extraction gain defaults to 18. Use 9 to reproduce the initial 32 mm
+comparison. Trial durations use simulated time. Gazebo model pose is used
+for evaluation. TCP motion is reconstructed from measured joint states via
+TF, and relative drift is computed in the cartridge frame from synchronized
+samples. A completed launch sequence reports data for inspection.
+
+| Requested pull | Extraction gain | Cartridge travel | TCP travel | Final arm Y error | Peak 3D relative drift |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 mm | 9 | 24.72 mm | 24.75 mm | 7.24 mm | 0.53 mm |
+| 32 mm | 18 | 28.39 mm | 28.40 mm | 3.58 mm | 0.80 mm |
+| 80 mm | 18 | 76.78 mm | 76.80 mm | 3.18 mm | 0.80 mm |
+| 120 mm | 18 | 116.34 mm | 116.36 mm | 3.62 mm | 0.91 mm |
+| 160 mm | 18 | 155.82 mm | 155.84 mm | 4.14 mm | 0.96 mm |
+
+The 160 mm trial finished at cartridge XYZ `[3.5000, 1.0842, 0.8600]` m
+with yaw about −0.06°. The nominal center of mass reaches the front of the
+guides after 180 mm of horizontal travel. The cartridge base clears the
+guides after approximately 410 mm in the ideal horizontal geometry.
+
+### Check the arm and Cartesian control manually
+
+Run each launch in a separate trial. In every shell, source the workspace and
+export the same ROS domain and Ignition partition as above.
+
+```bash
+ros2 launch cartridge_sim iiwa_mount.launch.py
+```
+
+From another container shell:
+
+```bash
+ros2 control list_controllers -c /iiwa/controller_manager
+ros2 control list_hardware_interfaces -c /iiwa/controller_manager
+ros2 action send_goal /iiwa/arm_trajectory_controller/follow_joint_trajectory \
+  control_msgs/action/FollowJointTrajectory \
+  '{trajectory: {joint_names: [iiwa_joint_a1, iiwa_joint_a2, iiwa_joint_a3, iiwa_joint_a4, iiwa_joint_a5, iiwa_joint_a6, iiwa_joint_a7], points: [{positions: [0.35, 0, 0, 0, 0, 0, 0], time_from_start: {sec: 3}}]}}'
+ros2 topic echo /iiwa/joint_state_broadcaster/joint_states --once
+ros2 run tf2_ros tf2_echo world iiwa_tool0 --ros-args -p use_sim_time:=true
+```
+
+Expect both controllers active, an A1 reading near 0.35 rad, and a tool yaw
+near 0.35 rad. The fixed mount is at world XYZ `[3.50, 0.15, 0.70]` m.
+Match joint measurements by name.
+
+For the effort hold and free-space Cartesian checks, use these launches in
+separate runs:
+
+```bash
+ros2 launch cartridge_sim iiwa_mount.launch.py command_interface:=effort
+ros2 launch cartridge_sim iiwa_mount.launch.py command_interface:=effort cartesian_demo:=true
+```
+
+The hold bends A2 by 0.15 rad relative to the captured start. The Cartesian
+demo prepares the elbow and moves the flange down 30 mm at fixed orientation.
+The observed motion was 29.38 mm with 0.70 mm final position error and 0.60 mm
+peak position tracking error. KDL supplies gravity and inertia for
+`tau = sat(g(q) + M(q) [Kp (qd − q) + Kd (dqd − dq)])`. The base gains are
+9 and 6. For extraction the damping gain is twice the square root of the
+configured proportional gain.
+
+### Check pregrasp, gripping and extraction manually
+
+Use the following launch for the approach and manual extraction sequence:
+
+```bash
+ros2 launch cartridge_sim iiwa_mount.launch.py command_interface:=effort \
+  machine_approach_demo:=true open_gripper:=true extraction_distance_mm:=160.0
+```
+
+For a pregrasp-only run, use `machine_pregrasp_demo:=true` in place of
+`machine_approach_demo:=true`. Check the machine targets and current TCP with
+`tf2_echo`. In `iiwa_link_0`, the nominal handle is
+`[0, 0.795, 0.235]` m and the pregrasp is `[0, 0.715, 0.235]` m.
+The TCP is 80 mm along the flange +Z axis. The observed pregrasp error was
+1.05 mm, and the open-gripper approach stopped 2.14 mm from the handle center.
+
+```bash
+ros2 run tf2_ros tf2_echo iiwa_link_0 machine_pregrasp
+ros2 run tf2_ros tf2_echo iiwa_link_0 machine_nominal_handle
+ros2 run tf2_ros tf2_echo iiwa_link_0 gripper_tcp --ros-args -p use_sim_time:=true
+```
+
+Run the TF checks separately and stop each with Ctrl+C. To reproduce the
+nominal pregrasp IK check without moving the arm, generate the URDF and run
+the checker. Its last argument is the Y offset from the original pregrasp.
+
+```bash
+xacro "$(ros2 pkg prefix --share cartridge_sim)/urdf/workshop_iiwa.urdf.xacro" \
+  -o /tmp/workshop_iiwa.urdf
+ros2 run cartridge_sim check_iiwa_pregrasp /tmp/workshop_iiwa.urdf 0.08 0.25
+```
+
+After `Machine approach TCP` appears, send the finger trajectory and inspect
+the result. A free-space closure check can use 5 mm for both fingers. Each
+position is absolute from the open position.
+
+```bash
+ros2 action send_goal /iiwa/gripper_controller/follow_joint_trajectory \
+  control_msgs/action/FollowJointTrajectory \
+  '{trajectory: {joint_names: [iiwa_upper_finger_joint, iiwa_lower_finger_joint], points: [{positions: [0.010, 0.006], time_from_start: {sec: 2}}]}}'
+ros2 topic echo /iiwa/gripper_controller/controller_state --once
+
+ros2 control load_controller -c /iiwa/controller_manager \
+  --set-state inactive gripper_force_controller &&
+ros2 control switch_controllers -c /iiwa/controller_manager --strict \
+  --deactivate gripper_controller --activate gripper_force_controller &&
+ros2 topic pub --once /iiwa/gripper_force_controller/commands \
+  std_msgs/msg/Float64MultiArray '{data: [0.40, 0.60]}'
+```
+
+After the fingers settle, send the final force command:
+
+```bash
+ros2 topic pub --once /iiwa/gripper_force_controller/commands \
+  std_msgs/msg/Float64MultiArray '{data: [0.90, 1.10]}'
+```
+
+Once the grasp settles, start the measurement in one shell and wait for
+`Baseline captured`. Call the extraction service from another shell.
+
+```bash
+ros2 run cartridge_sim measure_extraction.py --ros-args -p use_sim_time:=true
+```
+
+```bash
+ros2 service call /iiwa/test_extraction std_srvs/srv/Trigger '{}'
+```
+
+The trigger accepts one pull per run. If a force publication waits for a
+subscriber, check that the force controller has been loaded and activated in
+the current run. A trajectory result confirms joint tracking within its
+configured tolerance. Look at finger position and force together to assess
+contact, and compare cartridge and TCP displacement to confirm transport.
+
+### Reproduce the diagnostic comparisons
+
+- **Finger tracking away from contact.** Launch with `open_gripper:=true` in
+  position mode for the upright test, then repeat with
+  `command_interface:=effort machine_pregrasp_demo:=true open_gripper:=true`.
+  Send the same finger action with `positions: [0.005, 0.005]`. After settling,
+  check `reference.positions`, `feedback.positions` and `output.effort` on
+  `/iiwa/gripper_controller/controller_state`. Repeat at the handle with
+  `machine_approach_demo:=true`. Both fingers held 5 mm with the effort-output
+  PID. The horizontal no-contact force commands were about −0.098 and +0.098 N.
+- **First contact.** At the handle, try `[0.010, 0.006]` m, then
+  `[0.011, 0.007]` m in a separate contact test. We observed an opening near
+  34 mm and higher closing effort at the second setpoint, which requested
+  32 mm of opening. The action exceeded its goal tolerance. A sample after
+  an abort may show a new hold reference. Restart before the extraction run.
+- **Open-finger control.** Start the manual approach with
+  `extraction_distance_mm:=32.0`. After arrival, command `[0.0, 0.0]` m,
+  verify both finger positions, and call `/iiwa/test_extraction` while
+  keeping `gripper_controller` active. The flange returned to 47.93 mm
+  from the approach start against a 48.00 mm reference.
+- **Force comparison.** With the fingers at the handle, the first force
+  trial used `[0.10, 0.30]` N. The opening stabilized near 34 mm, but the
+  cartridge stayed seated during the pull. The later tests used
+  `[0.40, 0.60]` N followed by `[0.90, 1.10]` N. With guide friction
+  configured to 0.12, the synchronized pose measurements confirmed travel
+  of the cartridge and quantified relative drift.
+- **Reachability comparison.** The offline IK check with an 80 mm TCP uses
+  the original station at Y offset 0 and the current station at offset
+  0.25 m. To check intermediate points through the nominal handle, repeat
+  the checker with offsets 0.25, 0.27, 0.29, 0.31 and 0.33 m. The original
+  position yielded no in-limit frontal pregrasp in the tested seeds.
 
 ## Design and verification sequence
 
