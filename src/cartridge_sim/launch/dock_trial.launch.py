@@ -11,6 +11,7 @@ from launch_ros.substitutions import FindPackageShare
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument('hold_exchange', default_value='false'),
         DeclareLaunchArgument('inject_loss', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument(
@@ -31,6 +32,7 @@ def generate_launch_description():
             executable='dock_trial.py',
             parameters=[{
                 'use_sim_time': True,
+                'hold_exchange': ParameterValue(LaunchConfiguration('hold_exchange'), value_type=bool),
                 'inject_loss': ParameterValue(LaunchConfiguration('inject_loss'), value_type=bool),
             }],
             output='screen',

@@ -118,13 +118,21 @@ def exchange_goal(rotation, translation, standoff):
                      rib_center[1] - standoff * np.sin(yaw), yaw])
 
 
+def carrier_in_arm_frame(x, y, yaw, standoff):
+    """Invert base-from-goal and compose with the pedestal calibration."""
+    c, s = np.cos(yaw), np.sin(yaw)
+    # The rib plane is 300 mm in front of the pedestal axis.
+    return -0.30 - standoff - c * x - s * y, s * x - c * y, -yaw
+
+
 def main():
     import rclpy
     from cv_bridge import CvBridge, CvBridgeError
-    from geometry_msgs.msg import PoseArray, PoseStamped
+    from geometry_msgs.msg import PoseArray, PoseStamped, TransformStamped
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo, Image
+    from tf2_ros import TransformBroadcaster
 
     class DockPerception(Node):
         def __init__(self):
@@ -133,10 +141,12 @@ def main():
             # Distance from the exchange bay center to the plane of the rib faces.
             self.standoff = self.declare_parameter('dock_standoff', 0.66).value
             self.goal = self.create_publisher(PoseStamped, '/carrier/dock/exchange_goal', 1)
+            self.transforms = TransformBroadcaster(self)
             self.compare = self.declare_parameter('compare_upright', False).value
             if self.compare:
                 self.comparison = self.create_publisher(PoseArray, '/carrier/dock/pose_comparison', 1)
             self.info = None
+            self.pedestal_missing = None
             self.create_subscription(CameraInfo, '/carrier/dock_camera/camera_info',
                                      self.on_info, qos_profile_sensor_data)
             self.create_subscription(Image, '/carrier/dock_camera/image_raw',
@@ -194,7 +204,12 @@ def main():
                             status += ' (upright rejected)'
             if self.goal.get_subscription_count() and (
                     'Upright:' not in status or status.endswith('(upright rejected)')):
-                self.get_logger().info(status, throttle_duration_sec=1.0)
+                if status != 'Pedestal not detected':
+                    self.get_logger().info(status, throttle_duration_sec=1.0)
+            missing = status == 'Pedestal not detected'
+            if missing and self.pedestal_missing is not True:
+                self.get_logger().info('Pedestal not detected')
+            self.pedestal_missing = missing
             if not self.overlay.get_subscription_count():
                 return
             cv2.putText(image, status, (12, 24), cv2.FONT_HERSHEY_SIMPLEX,
@@ -202,6 +217,32 @@ def main():
             overlay = self.bridge.cv2_to_imgmsg(image, encoding='bgr8')
             overlay.header = msg.header
             self.overlay.publish(overlay)
+
+        def publish_transfer_frames(self, stamp, x, y, yaw):
+            arm_x, arm_y, arm_yaw = carrier_in_arm_frame(x, y, yaw, self.standoff)
+            if not np.isfinite([arm_x, arm_y, arm_yaw]).all():
+                return
+
+            carrier = TransformStamped()
+            carrier.header.stamp = stamp
+            carrier.header.frame_id = 'iiwa_link_0'
+            carrier.child_frame_id = 'carrier_dock_estimate'
+            carrier.transform.translation.x = float(arm_x)
+            carrier.transform.translation.y = float(arm_y)
+            carrier.transform.translation.z = -0.70
+            carrier.transform.rotation.z = float(np.sin(arm_yaw / 2))
+            carrier.transform.rotation.w = float(np.cos(arm_yaw / 2))
+
+            bay = TransformStamped()
+            bay.header.stamp = stamp
+            bay.header.frame_id = carrier.child_frame_id
+            bay.child_frame_id = 'carrier_return_bay'
+            # Origin and yaw of a seated spent cartridge, in the carrier frame.
+            bay.transform.translation.y = 0.24
+            bay.transform.translation.z = 0.61
+            bay.transform.rotation.z = -2.0 ** -0.5
+            bay.transform.rotation.w = 2.0 ** -0.5
+            self.transforms.sendTransform([carrier, bay])
 
         def publish_exchange_goal(self, upright, rotation, translation):
             x, y, yaw = exchange_goal(rotation, translation, self.standoff)
@@ -213,6 +254,7 @@ def main():
             goal.pose.orientation.z = float(np.sin(yaw / 2))
             goal.pose.orientation.w = float(np.cos(yaw / 2))
             self.goal.publish(goal)
+            self.publish_transfer_frames(goal.header.stamp, x, y, yaw)
             if self.compare:
                 self.get_logger().info(
                     f'Exchange goal | forward: {x:+.3f} m | left: {y:+.3f} m | '

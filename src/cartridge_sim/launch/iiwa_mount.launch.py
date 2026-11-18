@@ -57,6 +57,9 @@ def generate_launch_description():
         parameters=[{
             'robot_description': description,
             'use_sim_time': True,
+            'placement_speed_scale': ParameterValue(
+                LaunchConfiguration('placement_speed_scale'), value_type=float
+            ),
             'extraction_distance_mm': ParameterValue(
                 LaunchConfiguration('extraction_distance_mm'), value_type=float
             ),
@@ -101,6 +104,7 @@ def generate_launch_description():
         DeclareLaunchArgument('command_interface', default_value='position',
                               choices=['position', 'effort']),
         DeclareLaunchArgument('open_gripper', default_value='false'),
+        DeclareLaunchArgument('placement_speed_scale', default_value='1.0'),
         DeclareLaunchArgument('extraction_distance_mm', default_value='32.0'),
         DeclareLaunchArgument('extraction_kp', default_value='18.0'),
         DeclareLaunchArgument('machine_approach_demo', default_value='false'),
@@ -130,7 +134,7 @@ def generate_launch_description():
             executable='static_transform_publisher',
             name='machine_socket_transform',
             arguments=[
-                '--x', '3.5', '--y', '1.24', '--z', '0.86',
+                '--x', '3.5', '--y', '0.886658', '--z', '0.86',
                 '--frame-id', 'world', '--child-frame-id', 'machine_socket',
             ],
         ),
@@ -139,7 +143,7 @@ def generate_launch_description():
             executable='static_transform_publisher',
             name='machine_nominal_handle_transform',
             arguments=[
-                '--y', '-0.295', '--z', '0.075',
+                '--y', '-0.006658', '--z', '0.180', '--roll', '3.141592653589793',
                 '--frame-id', 'machine_socket', '--child-frame-id', 'machine_nominal_handle',
             ],
         ),
@@ -148,7 +152,7 @@ def generate_launch_description():
             executable='static_transform_publisher',
             name='machine_pregrasp_transform',
             arguments=[
-                '--y', '-0.08',
+                '--z', '-0.08',
                 '--frame-id', 'machine_nominal_handle', '--child-frame-id', 'machine_pregrasp',
             ],
         ),

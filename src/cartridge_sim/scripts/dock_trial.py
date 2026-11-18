@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Run a docking trial from the workshop's default spawn."""
 
+import math
 import time
 
 import rclpy
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformException, TransformListener
 from rclpy.action import ActionClient
 from rclpy.signals import SignalHandlerOptions
 
@@ -20,7 +25,106 @@ class DockTrial(VisualDock):
         self.active = False
         self.drop_until = None
         self.recovered = False
+        self.hold_exchange = self.declare_parameter('hold_exchange', False).value
         self.inject_loss = self.declare_parameter('inject_loss', True).value
+
+    def hold_for_exchange(self):
+        publisher = self.create_publisher(PoseStamped, '/carrier/exchange/ready_pose', 1)
+        buffer = Buffer()
+        listener = TransformListener(buffer, self)
+        odom = None
+
+        def on_odom(msg):
+            nonlocal odom
+            odom = msg
+
+        self.create_subscription(Odometry, '/carrier/odom', on_odom, qos_profile_sensor_data)
+        self.active = False
+        stopped_since = None
+        anchor = None
+        exchange_ready = False
+        deadline = time.monotonic() + 45.0
+
+        def yaw(q):
+            return math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                              1.0 - 2.0 * (q.y**2 + q.z**2))
+
+        def wrap(angle):
+            return math.atan2(math.sin(angle), math.cos(angle))
+
+        while rclpy.ok():
+            rclpy.spin_once(self, timeout_sec=0.05)
+            now = self.get_clock().now()
+            command = Twist()
+            if not exchange_ready and time.monotonic() >= deadline:
+                self.command.publish(command)
+                raise RuntimeError('Carrier final approach timed out')
+            if odom is None or not 0 <= (now - Time.from_msg(odom.header.stamp)).nanoseconds <= 350_000_000:
+                stopped_since = None
+                self.command.publish(command)
+                continue
+
+            if anchor is None:
+                try:
+                    carrier = buffer.lookup_transform('iiwa_link_0', 'carrier_dock_estimate', Time())
+                    at_image = buffer.lookup_transform(
+                        odom.header.frame_id, odom.child_frame_id, Time.from_msg(carrier.header.stamp))
+                except TransformException:
+                    self.command.publish(command)
+                    continue
+                if not 0 <= (now - Time.from_msg(carrier.header.stamp)).nanoseconds <= 350_000_000:
+                    self.command.publish(command)
+                    continue
+                anchor = (carrier.transform.translation, yaw(carrier.transform.rotation),
+                          at_image.transform.translation, yaw(at_image.transform.rotation))
+                self.get_logger().info('Visual docking pose captured; starting straight final approach')
+
+            reference, arm_yaw, odom_origin, odom_yaw = anchor
+            current = odom.pose.pose
+            dx = current.position.x - odom_origin.x
+            dy = current.position.y - odom_origin.y
+            c, s = math.cos(arm_yaw - odom_yaw), math.sin(arm_yaw - odom_yaw)
+            base_x = reference.x + c * dx - s * dy
+            base_y = reference.y + s * dx + c * dy
+            heading = wrap(arm_yaw + yaw(current.orientation) - odom_yaw)
+            yaw_error = wrap(-heading)
+            distance = -0.80 - base_x
+            velocity = odom.twist.twist
+            if distance < -0.015 or math.hypot(dx, dy) > 0.28:
+                self.command.publish(command)
+                raise RuntimeError('Carrier exceeded the final approach bounds')
+            if distance > 0.006 or abs(yaw_error) > math.radians(1.0):
+                stopped_since = None
+                if not exchange_ready:
+                    command.angular.z = max(-0.13, min(0.13, 1.4 * yaw_error))
+                    if abs(yaw_error) <= math.radians(2.0):
+                        command.linear.x = max(0.0, min(0.05, 0.8 * distance))
+                self.command.publish(command)
+                continue
+            self.command.publish(command)
+            if abs(velocity.linear.x) > 0.01 or abs(velocity.angular.z) > 0.02:
+                stopped_since = None
+                continue
+            if stopped_since is None:
+                stopped_since = now
+            if (now - stopped_since).nanoseconds < 400_000_000:
+                continue
+
+            # Use the front part of the existing bed. The cartridge's 130 mm
+            # half-length leaves 46 mm to the inside face of the front stop.
+            forward, left = 0.09, 0.22535
+            pose = PoseStamped()
+            pose.header.stamp = odom.header.stamp
+            pose.header.frame_id = 'iiwa_link_0'
+            pose.pose.position.x = base_x + forward * math.cos(heading) - left * math.sin(heading)
+            pose.pose.position.y = base_y + forward * math.sin(heading) + left * math.cos(heading)
+            pose.pose.position.z = reference.z + 0.61
+            pose.pose.orientation.z = math.sin((heading - math.pi / 2.0) / 2.0)
+            pose.pose.orientation.w = math.cos((heading - math.pi / 2.0) / 2.0)
+            if not exchange_ready:
+                self.get_logger().info('Carrier final approach complete; publishing return placement pose')
+                exchange_ready = True
+            publisher.publish(pose)
 
     def on_goal(self, msg):
         if not self.active:
@@ -84,6 +188,7 @@ def main():
         node.navigate()
         node.get_logger().info('Nav2 succeeded; starting visual docking')
         node.started = time.monotonic()
+        node.sim_started = None
         node.active = True
         while rclpy.ok() and node.result is None:
             rclpy.spin_once(node, timeout_sec=0.05)
@@ -96,6 +201,8 @@ def main():
         if node.inject_loss and not node.recovered:
             raise RuntimeError('Docking succeeded, but injected recovery was not observed')
         node.get_logger().info('Dock trial PASS: ' + node.result)
+        if node.hold_exchange:
+            node.hold_for_exchange()
         return 0
     except (RuntimeError, KeyboardInterrupt) as error:
         node.get_logger().error(f'Dock trial incomplete: {error}')

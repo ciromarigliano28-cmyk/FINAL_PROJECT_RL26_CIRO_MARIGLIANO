@@ -56,7 +56,7 @@ RUN apt-get update && apt-get install -y ros-humble-xacro \
     ros-humble-tf2-tools \
     ros-humble-turtlesim \
     ros-humble-plotjuggler-ros \
-    ros-humble-urdf-tutorial \ 
+    ros-humble-urdf-tutorial \
     ros-humble-ros-ign-bridge \
     ros-humble-ros-gz \
     ros-humble-navigation2 \

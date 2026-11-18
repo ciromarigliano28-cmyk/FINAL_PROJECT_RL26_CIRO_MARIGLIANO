@@ -34,6 +34,7 @@ class VisualDock(Node):
         self.create_subscription(PoseStamped, '/carrier/dock/exchange_goal',
                                  self.on_goal, qos_profile_sensor_data)
         self.started = time.monotonic()
+        self.sim_started = None
         self.last_received = None
         self.stamp = None
         self.goal = None
@@ -68,8 +69,12 @@ class VisualDock(Node):
 
     def step(self):
         now = time.monotonic()
-        if now - self.started > 45:
-            self.result = 'Docking timed out'
+        sim_now = self.get_clock().now().nanoseconds
+        if self.sim_started is None and sim_now > 0:
+            self.sim_started = sim_now
+        sim_elapsed = 0.0 if self.sim_started is None else (sim_now - self.sim_started) / 1e9
+        if sim_elapsed > 45.0 or now - self.started > 150.0:
+            self.result = f'Docking timed out ({sim_elapsed:.1f} s sim, {now - self.started:.1f} s wall)'
         elif self.last_received is None:
             if now - self.started > 5:
                 self.result = 'No fresh visual target'

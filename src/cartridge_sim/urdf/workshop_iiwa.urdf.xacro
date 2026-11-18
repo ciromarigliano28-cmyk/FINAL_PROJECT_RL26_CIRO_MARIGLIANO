@@ -31,13 +31,17 @@
         <inertia ixx="0.0000042" ixy="0" ixz="0" iyy="0.0000046" iyz="0" izz="0.0000006"/>
       </inertial>
       <xacro:gripper_box name="${side}_finger" xyz="0 0 0" size="0.024 0.012 0.070"/>
+      <!-- Turn inward beyond the rear face of the handle bar. The two
+           lips leave a 40 mm entry at q=0 and 72 mm at the release stop. -->
+      <xacro:gripper_box name="${side}_hook"
+          xyz="0 ${float(direction) * 0.0085} 0.038" size="0.024 0.005 0.008"/>
     </link>
     <joint name="iiwa_${side}_finger_joint" type="prismatic">
       <parent link="iiwa_open_gripper"/>
       <child link="iiwa_${side}_finger"/>
       <origin xyz="0 ${center} 0.065"/>
       <axis xyz="0 ${direction} 0"/>
-      <limit lower="0.0" upper="0.012" effort="10" velocity="0.01"/>
+      <limit lower="-0.016" upper="0.016" effort="10" velocity="0.01"/>
       <dynamics damping="1.0"/>
     </joint>
   </xacro:macro>

@@ -13,6 +13,7 @@
 #include <kdl_parser/kdl_parser.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
@@ -21,6 +22,12 @@ class IiwaEffortHold : public rclcpp::Node
 public:
   IiwaEffortHold() : Node("iiwa_effort_hold")
   {
+    placement_speed_scale_ = declare_parameter<double>("placement_speed_scale", 1.0);
+    if (!std::isfinite(placement_speed_scale_) ||
+      placement_speed_scale_ < 0.5 || placement_speed_scale_ > 1.25)
+    {
+      throw std::runtime_error("placement_speed_scale must be within [0.5, 1.25]");
+    }
     extraction_kp_ = declare_parameter<double>("extraction_kp", 18.0);
     if (!std::isfinite(extraction_kp_) || extraction_kp_ <= 0.0) {
       throw std::runtime_error("extraction_kp must be positive and finite");
@@ -52,20 +59,20 @@ public:
     {
       throw std::runtime_error("Cannot construct the seven-joint iiwa chain");
     }
-    // Fold the two fingers at their open positions into the flange inertia.
-    // The finger joints are controlled independently of the seven-joint arm.
+    // Fold the two open fingers into the flange inertia.
+    // These joints are controlled independently of the seven-joint arm.
     if (has_gripper) {
-      KDL::RigidBodyInertia fingers = KDL::RigidBodyInertia::Zero();
+      KDL::RigidBodyInertia accessories = KDL::RigidBodyInertia::Zero();
       for (const auto name : {"iiwa_upper_finger", "iiwa_lower_finger"}) {
-        const auto finger = tree.getSegment(name);
-        if (finger == tree.getSegments().end()) {
-          throw std::runtime_error("Missing gripper finger in the robot description");
+        const auto accessory = tree.getSegment(name);
+        if (accessory == tree.getSegments().end()) {
+          throw std::runtime_error(std::string("Missing gripper link: ") + name);
         }
-        const auto & segment = GetTreeElementSegment(finger->second);
-        fingers = fingers + segment.pose(0.0) * segment.getInertia();
+        const auto & segment = GetTreeElementSegment(accessory->second);
+        accessories = accessories + segment.pose(0.0) * segment.getInertia();
       }
       auto & flange = chain_.segments.back();
-      flange.setInertia(flange.getInertia() + fingers);
+      flange.setInertia(flange.getInertia() + accessories);
     }
     urdf::Model model;
     if (!model.initString(urdf)) {
@@ -82,6 +89,10 @@ public:
         const auto limit = model.getJoint(names_[index])->limits;
         lower_[index] = limit->lower;
         upper_[index] = limit->upper;
+        velocity_limit_[index] = limit->velocity;
+        if (!std::isfinite(limit->velocity) || limit->velocity <= 0.0) {
+          throw std::runtime_error("Missing positive velocity limit for " + names_[index]);
+        }
         ++index;
       }
     }
@@ -113,7 +124,206 @@ public:
             extraction_requested_ = true;
           }
         });
+      transfer_service_ = create_service<std_srvs::srv::Trigger>(
+        "test_pickup_transfer",
+        [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+        std_srvs::srv::Trigger::Response::SharedPtr response) {
+          if (!extraction_reported_ || extraction_distance_mm_ != machine_approach_mm ||
+            transfer_requested_)
+          {
+            response->message = "Transfer requires a settled 80 mm pickup and can run once";
+            return;
+          }
+          response->success = plan_transfer();
+          response->message = response->success ? "Starting 90 degree transfer arc" :
+            "Transfer IK rejected; holding the pickup endpoint";
+          transfer_requested_ = response->success;
+        });
     }
+    ready_pose_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+      "/carrier/exchange/ready_pose", 1,
+      [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr pose) { ready_pose_ = pose; });
+    place_service_ = create_service<std_srvs::srv::Trigger>(
+      "plan_carrier_place",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        if (!extraction_reported_ || extraction_distance_mm_ != machine_approach_mm ||
+          transfer_requested_ || !ready_pose_ || ready_pose_->header.frame_id != "iiwa_link_0")
+        {
+          response->message = "Place requires a settled pickup and a confirmed carrier pose";
+          return;
+        }
+        const double age = (get_clock()->now() -
+          rclcpp::Time(ready_pose_->header.stamp, get_clock()->get_clock_type())).seconds();
+        if (age < 0.0 || age > 0.35) {
+          response->message = "Carrier pose expired";
+          return;
+        }
+        response->success = plan_transfer(ready_pose_.get());
+        place_planned_ = response->success;
+        transfer_requested_ = response->success;
+        if (response->success) {
+          begin_placement_motion("Transfer arc", placement_duration(18.0));
+        }
+        response->message = response->success ?
+          "Starting measured-bay transfer to hover" :
+          "Measured bay trajectory rejected; holding cartridge at pickup";
+      });
+    correction_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+      "placement_correction", 1,
+      [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr pose) { correction_ = pose; });
+    correction_status_service_ = create_service<std_srvs::srv::Trigger>(
+      "placement_correction_status",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        const double age = correction_ ? (now() - rclcpp::Time(correction_->header.stamp,
+          get_clock()->get_clock_type())).seconds() : -1.0;
+        response->success = correction_ && age >= 0.0 && age <= 0.35;
+        response->message = response->success ? "Measured correction received" : "Awaiting fresh correction";
+      });
+    motion_status_service_ = create_service<std_srvs::srv::Trigger>(
+      "placement_motion_status",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        const double age = last_placement_stamp_ ? (now() - *last_placement_stamp_).seconds() : -1.0;
+        response->success = place_planned_ && transfer_reported_ && age >= 0.0 && age <= 0.35;
+        response->message = motion_label_ + ": target error " +
+          std::to_string(placement_error_mm_) + " mm / " +
+          std::to_string(placement_rotation_error_) + " rad; joint sample age " +
+          std::to_string(age) + " s; " +
+          (response->success ? "measured motion stable" : "waiting for measured stability");
+      });
+    centering_service_ = create_service<std_srvs::srv::Trigger>(
+      "center_cartridge",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        if (!place_planned_ || !transfer_reported_ || descent_started_ || !correction_) {
+          response->message = "Centering requires a settled hover and a measured correction";
+          return;
+        }
+        const auto correction = correction_;
+        correction_.reset();
+        const auto & p = correction->pose.position;
+        const double age = (now() - rclcpp::Time(correction->header.stamp,
+          get_clock()->get_clock_type())).seconds();
+        if (correction->header.frame_id != "iiwa_link_0" || age < 0.0 || age > 0.35 ||
+          !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+          std::hypot(p.x, p.y) > 0.015 || std::abs(p.z) > 1e-6)
+        {
+          response->message = "Correction must be fresh, horizontal and within 15 mm";
+          return;
+        }
+        response->success = plan_translation(KDL::Vector(p.x, p.y, 0.0));
+        response->message = response->success ? "Starting measured hover centering" :
+          "Centering IK rejected; holding hover";
+        if (response->success) {
+          begin_placement_motion("Hover centering", placement_duration(3.0));
+        }
+      });
+    hold_service_ = create_service<std_srvs::srv::Trigger>(
+      "hold_placement",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        if (!place_planned_ || !transfer_requested_) {
+          response->message = "No active placement to hold";
+          return;
+        }
+        for (auto & waypoint : transfer_waypoints_) {
+          waypoint = position_;
+        }
+        correction_.reset();
+        begin_placement_motion("Guarded placement hold", 0.5);
+        response->success = true;
+        response->message = "Placement halted at the measured joint pose";
+      });
+    disengage_service_ = create_service<std_srvs::srv::Trigger>(
+      "disengage_handle",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        if (!place_planned_ || !descent_started_ || !transfer_reported_ ||
+          retreat_started_ || !correction_)
+        {
+          response->message = "Disengagement requires a stable release pose and fresh correction";
+          return;
+        }
+        const auto correction = correction_;
+        correction_.reset();
+        const auto & p = correction->pose.position;
+        const double age = (now() - rclcpp::Time(correction->header.stamp,
+          get_clock()->get_clock_type())).seconds();
+        if (correction->header.frame_id != "iiwa_link_0" || age < 0.0 || age > 0.35 ||
+          !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+          std::hypot(p.x, p.y) > 0.00801 || std::abs(p.z) > 1e-6)
+        {
+          response->message = "Disengagement correction must be horizontal, fresh and within 8 mm";
+          return;
+        }
+        response->success = plan_translation(KDL::Vector(p.x, p.y, 0.0), true);
+        response->message = response->success ? "Starting measured handle disengagement" :
+          "Disengagement IK rejected; holding release pose";
+        if (response->success) {
+          begin_placement_motion("Handle disengagement", 2.5);
+        }
+      });
+    retreat_service_ = create_service<std_srvs::srv::Trigger>(
+      "retreat_cartridge",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        if (!descent_started_ || !transfer_reported_ || retreat_started_) {
+          response->message = "Retreat requires a settled descent and can run once";
+          return;
+        }
+        response->success = plan_translation(KDL::Vector(0.0, 0.0, 0.080), true);
+        response->message = response->success ? "Starting 80 mm vertical retreat from measured release pose" :
+          "Retreat IK rejected; holding pose";
+        if (response->success) {
+          retreat_started_ = true;
+          begin_placement_motion("Bay retreat", 6.0);
+        }
+      });
+    descent_service_ = create_service<std_srvs::srv::Trigger>(
+      "lower_cartridge",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        if (!place_planned_ || !transfer_reported_ || retreat_started_) {
+          response->message = "Descent requires a stable placement pose";
+          return;
+        }
+        if (!ready_pose_ || ready_pose_->header.frame_id != "iiwa_link_0") {
+          response->message = "Descent requires a confirmed carrier pose";
+          return;
+        }
+        const double age = (now() - rclcpp::Time(ready_pose_->header.stamp,
+          get_clock()->get_clock_type())).seconds();
+        if (age < 0.0 || age > 0.35) {
+          response->message = "Carrier pose expired before descent";
+          return;
+        }
+        if (!correction_) {
+          response->message = "Descent requires a measured vertical step";
+          return;
+        }
+        const auto correction = correction_;
+        correction_.reset();
+        const auto & step = correction->pose.position;
+        const double step_age = (now() - rclcpp::Time(correction->header.stamp,
+          get_clock()->get_clock_type())).seconds();
+        if (correction->header.frame_id != "iiwa_link_0" || step_age < 0.0 || step_age > 0.35 ||
+          !std::isfinite(step.z) || step.z >= 0.0 || step.z < -0.00501 ||
+          !std::isfinite(step.x) || !std::isfinite(step.y) ||
+          std::hypot(step.x, step.y) > 1e-6)
+        {
+          response->message = "Descent step must be fresh, vertical and at most 5 mm";
+          return;
+        }
+        response->success = plan_translation(KDL::Vector(0.0, 0.0, step.z));
+        response->message = response->success ? "Starting guarded vertical descent" :
+          "Descent IK rejected; holding above the bay";
+        if (response->success) {
+          descent_started_ = true;
+          begin_placement_motion("Bay descent step", placement_duration(1.5));
+        }
+      });
     state_ = create_subscription<sensor_msgs::msg::JointState>(
       "joint_state_broadcaster/joint_states", rclcpp::SensorDataQoS().keep_last(1),
       [this](sensor_msgs::msg::JointState::ConstSharedPtr state) { update(*state); });
@@ -122,7 +332,7 @@ public:
 private:
   KDL::Vector segment_delta() const
   {
-    return machine_approach_demo_ ? KDL::Vector(0.0, machine_approach_mm / 1000.0, 0.0) : KDL::Vector(0.0, 0.0, -0.03);
+    return machine_approach_demo_ ? KDL::Vector(0.0, 0.0, -machine_approach_mm / 1000.0) : KDL::Vector(0.0, 0.0, -0.03);
   }
 
   void plan_segment()
@@ -135,7 +345,7 @@ private:
     }
     if (machine_approach_demo_) {
       const auto tcp = segment_start_ * KDL::Frame(KDL::Vector(0.0, 0.0, 0.08));
-      const KDL::Frame expected(KDL::Rotation::RotX(-std::acos(0.0)), {0.0, 0.715, 0.235});
+      const KDL::Frame expected(KDL::Rotation::RotX(std::acos(-1.0)), {0.0, 0.73, 0.42});
       const auto error = KDL::diff(tcp, expected);
       if (error.vel.Norm() > 0.005 || error.rot.Norm() > 0.02) {
         RCLCPP_ERROR(
@@ -169,7 +379,7 @@ private:
     plan_ready_ = true;
     RCLCPP_INFO(
       get_logger(), "Cartesian segment: %s in iiwa_link_0, fixed orientation",
-      machine_approach_demo_ ? "80 mm toward machine (+Y)" : "30 mm down");
+      machine_approach_demo_ ? "80 mm down toward top handle" : "30 mm down");
   }
 
   bool plan_extraction_extension()
@@ -220,6 +430,146 @@ private:
     return index < 0 ? extension_[-index - 1] : waypoints_[index];
   }
 
+  bool plan_transfer(const geometry_msgs::msg::PoseStamped * bay = nullptr)
+  {
+    KDL::ChainIkSolverPos_LMA ik(chain_);
+    transfer_waypoints_[0] = waypoints_[0];
+    KDL::Frame flange_start;
+    if (fk_->JntToCart(transfer_waypoints_[0], flange_start) < 0) {
+      return false;
+    }
+    const KDL::Vector tcp_offset(0.0, 0.0, 0.080);
+    const auto tcp_start = flange_start * tcp_offset;
+    const double half_turn = 0.5 * std::acos(-1.0);
+    double sweep = half_turn;
+    double yaw = half_turn;
+    KDL::Vector place_tcp;
+    if (bay) {
+      const auto & p = bay->pose.position;
+      const auto & q = bay->pose.orientation;
+      const double norm = std::hypot(q.z, q.w);
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+        !std::isfinite(norm) || norm < 0.99 || norm > 1.01 ||
+        !std::isfinite(q.x) || !std::isfinite(q.y) || std::hypot(q.x, q.y) > 0.01 ||
+        p.x >= 0.0)
+      {
+        return false;
+      }
+      sweep = std::atan2(-p.x, p.y);
+      const double pi = 2.0 * half_turn;
+      const double bay_yaw = 2.0 * std::atan2(q.z, q.w);
+      yaw = std::remainder(bay_yaw + pi, 2.0 * pi);
+      // The rectangular cartridge also fits reversed. Use the branch that
+      // passed the transfer arc, accounting for the offset of the handle.
+      place_tcp = KDL::Vector(p.x, p.y, p.z + 0.090) +
+        KDL::Rotation::RotZ(yaw) * KDL::Vector(0.0, -0.006658, 0.180);
+      RCLCPP_INFO(get_logger(), "Measured bay [%.3f, %.3f, %.3f] m; sweep %.1f deg, yaw %.1f deg",
+        p.x, p.y, p.z, sweep * 180.0 / pi, yaw * 180.0 / pi);
+    }
+    const auto arc_end = KDL::Rotation::RotZ(sweep) * tcp_start;
+    const KDL::Vector above_bay(place_tcp.x(), place_tcp.y(), tcp_start.z());
+    for (std::size_t k = 1; k <= transfer_steps; ++k) {
+      const double u = static_cast<double>(k) / transfer_steps;
+      const double arc = bay ? std::min(2.0 * u, 1.0) : u;
+      const auto orientation = KDL::Rotation::RotZ(yaw * arc) * flange_start.M;
+      auto tcp = KDL::Rotation::RotZ(sweep * arc) * tcp_start;
+      if (bay && u > 0.75) {
+        tcp = above_bay + (place_tcp - above_bay) * (4.0 * u - 3.0);
+      } else if (bay && u > 0.5) {
+        tcp = arc_end + (above_bay - arc_end) * (4.0 * u - 2.0);
+      }
+      const KDL::Frame target(orientation, tcp - orientation * tcp_offset);
+      auto & solution = transfer_waypoints_[k];
+      solution.resize(joint_count);
+      const auto & previous = transfer_waypoints_[k - 1];
+      KDL::Frame actual;
+      if (ik.CartToJnt(previous, target, solution) < 0 || fk_->JntToCart(solution, actual) < 0) {
+        RCLCPP_ERROR(get_logger(), "Transfer IK/FK failed at sample %zu", k);
+        return false;
+      }
+      const auto error = KDL::diff(actual, target);
+      if (error.vel.Norm() > 0.001 || error.rot.Norm() > 0.01) {
+        return false;
+      }
+      for (std::size_t j = 0; j < joint_count; ++j) {
+        if (!std::isfinite(solution(j)) || solution(j) < lower_[j] || solution(j) > upper_[j] ||
+          std::abs(solution(j) - previous(j)) > 0.04)
+        {
+          RCLCPP_ERROR(get_logger(), "Transfer rejected at sample %zu for %s", k, names_[j].c_str());
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  double placement_duration(double nominal) const
+  {
+    double duration = nominal / placement_speed_scale_;
+    // Cubic time scaling has peak index rate 1.5 * steps / duration.
+    for (std::size_t k = 1; k <= transfer_steps; ++k) {
+      for (std::size_t j = 0; j < joint_count; ++j) {
+        const double increment = std::abs(transfer_waypoints_[k](j) - transfer_waypoints_[k - 1](j));
+        duration = std::max(duration, 1.5 * transfer_steps * increment / velocity_limit_[j]);
+      }
+    }
+    return duration;
+  }
+
+  void begin_placement_motion(const std::string & label, double duration)
+  {
+    KDL::Frame measured;
+    if (fk_->JntToCart(position_, measured) >= 0) {
+      motion_start_tcp_ = measured * KDL::Frame(KDL::Vector(0.0, 0.0, 0.080));
+    } else {
+      motion_start_tcp_.reset();
+    }
+    motion_label_ = label;
+    motion_duration_ = duration;
+    transfer_reported_ = false;
+    transfer_start_.reset();
+    stable_since_.reset();
+    RCLCPP_INFO(get_logger(), "%s reference duration %.2f simulated seconds", label.c_str(), duration);
+  }
+
+  bool plan_translation(const KDL::Vector & delta, bool measured_start = false)
+  {
+    auto planned = transfer_waypoints_;
+    // Loaded placement retains its reference so geometric corrections can
+    // compensate static effort bias. After release, retreat starts at the
+    // actual configuration to avoid pulling toward the old grasp reference.
+    planned[0] = measured_start ? position_ : transfer_waypoints_.back();
+    KDL::Frame start;
+    if (fk_->JntToCart(planned[0], start) < 0) {
+      return false;
+    }
+    KDL::ChainIkSolverPos_LMA ik(chain_);
+    for (std::size_t k = 1; k <= transfer_steps; ++k) {
+      auto target = start;
+      target.p = start.p + delta * (static_cast<double>(k) / transfer_steps);
+      auto & solution = planned[k];
+      const auto & previous = planned[k - 1];
+      KDL::Frame actual;
+      if (ik.CartToJnt(previous, target, solution) < 0 || fk_->JntToCart(solution, actual) < 0) {
+        return false;
+      }
+      const auto error = KDL::diff(actual, target);
+      if (error.vel.Norm() > 0.001 || error.rot.Norm() > 0.01) {
+        return false;
+      }
+      for (std::size_t j = 0; j < joint_count; ++j) {
+        const double q = solution(j);
+        if (!std::isfinite(q) || q < lower_[j] || q > upper_[j] ||
+          std::abs(q - previous(j)) > 0.04)
+        {
+          return false;
+        }
+      }
+    }
+    transfer_waypoints_ = std::move(planned);
+    return true;
+  }
+
   void update(const sensor_msgs::msg::JointState & state)
   {
     std::array<double, joint_count> velocity{};
@@ -246,6 +596,18 @@ private:
       extraction_requested_ = false;
       extraction_start_.reset();
       extraction_reported_ = false;
+      transfer_requested_ = false;
+      place_planned_ = false;
+      descent_started_ = false;
+      retreat_started_ = false;
+      correction_.reset();
+      stable_since_.reset();
+
+      last_placement_stamp_.reset();
+      motion_duration_ = 18.0;
+      motion_label_ = "Transfer arc";
+      transfer_reported_ = false;
+      transfer_start_.reset();
       peak_tracking_error_ = 0.0;
       peak_lateral_error_ = 0.0;
       peak_orientation_error_ = 0.0;
@@ -304,15 +666,77 @@ private:
         KDL::Frame actual;
         if (fk_->JntToCart(position_, actual) >= 0) {
           RCLCPP_INFO(
-            get_logger(), "Extraction arm result: flange Y %.2f mm from approach start (expected %.2f mm)",
-            (actual.p[1] - segment_start_.p[1]) * 1000.0,
-            machine_approach_mm - extraction_distance_mm_);
+            get_logger(), "Extraction arm result: flange Z %.2f mm from approach start (expected %.2f mm)",
+            (actual.p[2] - segment_start_.p[2]) * 1000.0,
+            extraction_distance_mm_ - machine_approach_mm);
           extraction_reported_ = true;
         }
       }
     }
     const int k = std::min(static_cast<int>(std::floor(index)), static_cast<int>(segment_steps) - 1);
     const double fraction = index - k;
+    double transfer_index = 0.0;
+    double transfer_rate = 0.0;
+    if (transfer_requested_) {
+      if (!transfer_start_) {
+        transfer_start_ = stamp;
+      }
+      const double duration = motion_duration_;
+      const double elapsed_transfer = (stamp - *transfer_start_).seconds();
+      const double progress = std::clamp(elapsed_transfer / duration, 0.0, 1.0);
+      transfer_index = transfer_steps * progress * progress * (3.0 - 2.0 * progress);
+      transfer_rate = transfer_steps * 6.0 * progress * (1.0 - progress) / duration;
+      KDL::Frame actual;
+      KDL::Frame target;
+      if (fk_->JntToCart(position_, actual) >= 0 &&
+        fk_->JntToCart(transfer_waypoints_.back(), target) >= 0)
+      {
+        const auto error = KDL::diff(actual, target);
+        placement_error_mm_ = 1000.0 * error.vel.Norm();
+        placement_rotation_error_ = error.rot.Norm();
+        const double dt = last_placement_stamp_ ? (stamp - *last_placement_stamp_).seconds() : 0.0;
+        const bool fresh_sequence = dt > 0.0 && dt < 0.2;
+        const auto tcp = actual * KDL::Vector(0.0, 0.0, 0.080);
+        // During loaded placement the coordinator checks the four measured
+        // margins and floor height. A static PD bias is not motion.
+        const bool endpoint_ok = place_planned_ ||
+          (placement_error_mm_ <= 15.0 && placement_rotation_error_ <= 0.03);
+        const bool withdrawn = !retreat_started_ || (motion_start_tcp_ &&
+          tcp.z() - motion_start_tcp_->p.z() >= 0.070 &&
+          std::hypot(tcp.x() - motion_start_tcp_->p.x(), tcp.y() - motion_start_tcp_->p.y()) <= 0.010 &&
+          KDL::diff(motion_start_tcp_->M, actual.M).Norm() <= 0.03);
+        if (elapsed_transfer >= duration && endpoint_ok && withdrawn && fresh_sequence)
+        {
+          // Use a sustained pose window. Differentiating successive FK
+          // samples amplified Gazebo joint jitter at small sampling periods.
+          if (!stable_since_ || (tcp - stability_tcp_).Norm() > 0.0005 ||
+            KDL::diff(stability_rotation_, actual.M).Norm() > 0.003) {
+            stable_since_ = stamp;
+            stability_tcp_ = tcp;
+            stability_rotation_ = actual.M;
+            transfer_reported_ = false;
+          }
+          if ((stamp - *stable_since_).seconds() >= 0.5 && !transfer_reported_) {
+            RCLCPP_INFO(get_logger(),
+              "%s stable; TCP [%.3f, %.3f, %.3f] m; target residual %.2f mm / %.4f rad",
+              motion_label_.c_str(), tcp.x(), tcp.y(), tcp.z(),
+              placement_error_mm_, placement_rotation_error_);
+            transfer_reported_ = true;
+            if (retreat_started_ && motion_start_tcp_) {
+              RCLCPP_INFO(get_logger(), "Measured vertical withdrawal %.1f mm, lateral drift %.1f mm",
+                1000.0 * (tcp.z() - motion_start_tcp_->p.z()),
+                1000.0 * std::hypot(tcp.x() - motion_start_tcp_->p.x(), tcp.y() - motion_start_tcp_->p.y()));
+            }
+          }
+        } else {
+          stable_since_.reset();
+          transfer_reported_ = false;
+        }
+
+        last_placement_stamp_ = stamp;
+      }
+    }
+    const auto transfer_k = std::min(static_cast<std::size_t>(transfer_index), transfer_steps - 1);
     const double active_kp = extraction_requested_ ? extraction_kp_ : kp;
     const double active_kd = extraction_requested_ ? 2.0 * std::sqrt(active_kp) : kd;
     std::array<double, joint_count> acceleration{};
@@ -331,6 +755,12 @@ private:
         desired = waypoint(k)(i) + fraction * increment;
         desired_velocity = index_rate * increment;
       }
+      if (transfer_requested_) {
+        const double start = transfer_waypoints_[transfer_k](i);
+        const double increment = transfer_waypoints_[transfer_k + 1](i) - start;
+        desired = start + (transfer_index - transfer_k) * increment;
+        desired_velocity = transfer_rate * increment;
+      }
       const double error = desired - position_(i);
       const double velocity_error = desired_velocity - velocity[i];
       acceleration[i] = active_kp * error + active_kd * velocity_error; //PD in azione
@@ -342,9 +772,8 @@ private:
       double reference = gravity_(i);
       for (std::size_t j = 0; j < joint_count; ++j) {
         reference += inertia_(i, j) * acceleration[j];
-        //moltiplicato per la matrice di inerzia e ottenuto la reference, il torque.
       }
-      torque.data[i] = std::clamp(reference, -limit[i], limit[i]); //clamping per saturazione
+      torque.data[i] = std::clamp(reference, -limit[i], limit[i]);
     }
     command_->publish(torque);
 
@@ -352,7 +781,7 @@ private:
       KDL::Frame flange;
       if (fk_->JntToCart(position_, flange) >= 0) {
         const auto tcp = flange * KDL::Frame(KDL::Vector(0.0, 0.0, 0.08));
-        const KDL::Frame goal(KDL::Rotation::RotX(-std::acos(0.0)), {0.0, 0.715, 0.235});
+        const KDL::Frame goal(KDL::Rotation::RotX(std::acos(-1.0)), {0.0, 0.73, 0.42});
         const auto error = KDL::diff(tcp, goal);
         RCLCPP_INFO(
           get_logger(), "Machine pregrasp TCP: [%.3f, %.3f, %.3f] m; error %.2f mm / %.4f rad",
@@ -369,7 +798,7 @@ private:
         const auto error = KDL::diff(actual, desired);
         peak_tracking_error_ = std::max(peak_tracking_error_, error.vel.Norm());
         peak_lateral_error_ = std::max(
-          peak_lateral_error_, std::hypot(error.vel[0], error.vel[machine_approach_demo_ ? 2 : 1]));
+          peak_lateral_error_, std::hypot(error.vel[0], error.vel[1]));
         peak_orientation_error_ = std::max(peak_orientation_error_, error.rot.Norm());
         ++tracking_samples_;
       }
@@ -397,7 +826,7 @@ private:
           RCLCPP_INFO(
             get_logger(), "Machine approach TCP: [%.3f, %.3f, %.3f] m; handle distance %.2f mm",
             tcp.p[0], tcp.p[1], tcp.p[2],
-            (tcp.p - KDL::Vector(0.0, 0.795, 0.235)).Norm() * 1000.0);
+            (tcp.p - KDL::Vector(0.0, 0.73, 0.34)).Norm() * 1000.0);
         }
         reported_final_ = true;
       }
@@ -413,7 +842,7 @@ private:
   static constexpr double segment_duration = 5.0;
   // In-limit IK solution for the nominal machine pregrasp, ordered A1-A7.
   static constexpr std::array<double, joint_count> machine_pregrasp_joints{
-    -0.647441, -1.84864, 1.67661, -1.84198, 0.31373, -0.937288, -0.030226};
+    -1.36464, -0.976268, -0.762561, 0.572605, 0.616872, -1.71714, 1.38891};
   bool machine_approach_demo_{false};
   bool machine_pregrasp_demo_{false};
   bool cartesian_demo_{false};
@@ -425,6 +854,37 @@ private:
   double extraction_distance_mm_{32.0};
   double extraction_kp_{18.0};
   bool extraction_requested_{false};
+  static constexpr std::size_t transfer_steps = 240;
+  std::array<KDL::JntArray, transfer_steps + 1> transfer_waypoints_;
+  bool transfer_requested_{false};
+  bool place_planned_{false};
+  bool descent_started_{false};
+  bool retreat_started_{false};
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr disengage_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr correction_status_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr hold_service_;
+  double placement_error_mm_{0.0};
+  double placement_rotation_error_{0.0};
+  std::optional<KDL::Frame> motion_start_tcp_;
+  KDL::Vector stability_tcp_;
+  KDL::Rotation stability_rotation_;
+  std::optional<rclcpp::Time> last_placement_stamp_;
+  std::optional<rclcpp::Time> stable_since_;
+  double motion_duration_{18.0};
+  double placement_speed_scale_{1.0};
+  std::string motion_label_{"Transfer arc"};
+  geometry_msgs::msg::PoseStamped::ConstSharedPtr correction_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr correction_subscription_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr centering_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr retreat_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr motion_status_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr descent_service_;
+  bool transfer_reported_{false};
+  std::optional<rclcpp::Time> transfer_start_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr transfer_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr place_service_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr ready_pose_subscription_;
+  geometry_msgs::msg::PoseStamped::ConstSharedPtr ready_pose_;
   bool extraction_reported_{false};
   std::optional<rclcpp::Time> extraction_start_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr approach_status_service_;
@@ -439,6 +899,7 @@ private:
   std::array<KDL::JntArray, segment_steps> extension_;
   std::array<double, joint_count> lower_{};
   std::array<double, joint_count> upper_{};
+  std::array<double, joint_count> velocity_limit_{};
   std::array<std::string, joint_count> names_;
   KDL::JntArray position_{joint_count};
   KDL::JntArray initial_{joint_count};
