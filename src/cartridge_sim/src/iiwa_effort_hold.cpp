@@ -7,6 +7,9 @@
 #include <string>
 
 #include <kdl/chaindynparam.hpp>
+#include <kdl/chainjnttojacsolver.hpp>
+#include "cartridge_sim/payload_gravity.hpp"
+#include "cartridge_sim/srv/set_payload.hpp"
 #include <kdl/chainfksolverpos_recursive.hpp>
 #include <kdl/chainiksolverpos_lma.hpp>
 #include <urdf/model.h>
@@ -14,6 +17,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
@@ -22,6 +26,10 @@ class IiwaEffortHold : public rclcpp::Node
 public:
   IiwaEffortHold() : Node("iiwa_effort_hold")
   {
+    motion_speed_scale_ = declare_parameter<double>("motion_speed_scale", 1.0);
+    if (!std::isfinite(motion_speed_scale_) || motion_speed_scale_ < 1.0 || motion_speed_scale_ > 3.0) {
+      throw std::runtime_error("motion_speed_scale must be within [1.0, 3.0]");
+    }
     placement_speed_scale_ = declare_parameter<double>("placement_speed_scale", 1.0);
     if (!std::isfinite(placement_speed_scale_) ||
       placement_speed_scale_ < 0.5 || placement_speed_scale_ > 1.25)
@@ -96,6 +104,44 @@ public:
         ++index;
       }
     }
+    tip_frame_ = tip;
+    jacobian_solver_ = std::make_unique<KDL::ChainJntToJacSolver>(chain_);
+    payload_torque_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>(
+      "payload_gravity_torque", 1);
+    payload_service_ = create_service<cartridge_sim::srv::SetPayload>(
+      "set_payload",
+      [this](const cartridge_sim::srv::SetPayload::Request::SharedPtr request,
+      cartridge_sim::srv::SetPayload::Response::SharedPtr response) {
+        const auto & center = request->center.point;
+        const double age = (now() - rclcpp::Time(request->center.header.stamp,
+          get_clock()->get_clock_type())).seconds();
+        const double joint_age = joint_stamp_ ? (now() - *joint_stamp_).seconds() : -1.0;
+        const bool empty = request->state == "empty";
+        if ((!empty && request->state != "spent" && request->state != "new") ||
+          !std::isfinite(request->mass) || request->mass < 0.0 || request->mass > 1.0 ||
+          (empty ? request->mass != 0.0 : request->mass <= 0.0) ||
+          request->center.header.frame_id != tip_frame_ ||
+          !std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+          KDL::Vector(center.x, center.y, center.z).Norm() > 0.5 ||
+          age < 0.0 || age > 0.35 || joint_age < 0.0 || joint_age > 0.35 ||
+          max_joint_speed_ > 0.03 ||
+          (!empty && (payload_state_ != "empty" || payload_mass_ > 1e-9)))
+        {
+          response->message = "Payload rejected: require fresh settled arm, tip-frame COM, "
+            "mass in (0,1] kg and empty arm before a new load; release uses state=empty, mass=0";
+          return;
+        }
+        if (!empty) {
+          payload_center_ = KDL::Vector(center.x, center.y, center.z);
+        }
+        payload_state_ = request->state;
+        payload_target_mass_ = request->mass;
+        response->success = true;
+        response->message = "Gravity-only payload " + payload_state_ + ": " +
+          std::to_string(payload_target_mass_) + " kg; load ramp up to 0.5 sim s";
+        RCLCPP_INFO(get_logger(), "%s; COM [%f, %f, %f] in %s", response->message.c_str(),
+          payload_center_.x(), payload_center_.y(), payload_center_.z(), tip_frame_.c_str());
+      });
     fk_ = std::make_unique<KDL::ChainFkSolverPos_recursive>(chain_);
     dynamics_ = std::make_unique<KDL::ChainDynParam>(chain_, KDL::Vector(0, 0, -9.81));
     command_ = create_publisher<std_msgs::msg::Float64MultiArray>(
@@ -204,16 +250,22 @@ public:
         const auto correction = correction_;
         correction_.reset();
         const auto & p = correction->pose.position;
+        const auto & q = correction->pose.orientation;
+        const double norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+        const double angle = norm < 1e-12 ? 0.0 : 2.0 * std::atan2(q.z, q.w);
+        const double yaw = std::atan2(std::sin(angle), std::cos(angle));
         const double age = (now() - rclcpp::Time(correction->header.stamp,
           get_clock()->get_clock_type())).seconds();
         if (correction->header.frame_id != "iiwa_link_0" || age < 0.0 || age > 0.35 ||
           !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
-          std::hypot(p.x, p.y) > 0.015 || std::abs(p.z) > 1e-6)
+          !std::isfinite(norm) || std::abs(q.x) > 1e-6 || std::abs(q.y) > 1e-6 ||
+          (norm >= 1e-12 && std::abs(norm - 1.0) > 0.001) ||
+          std::hypot(p.x, p.y) > 0.015 || std::abs(p.z) > 1e-6 || std::abs(yaw) > 0.05236)
         {
-          response->message = "Correction must be fresh, horizontal and within 15 mm";
+          response->message = "Correction must be fresh, horizontal, within 15 mm and 3 degrees yaw";
           return;
         }
-        response->success = plan_translation(KDL::Vector(p.x, p.y, 0.0));
+        response->success = plan_translation(KDL::Vector(p.x, p.y, 0.0), false, yaw);
         response->message = response->success ? "Starting measured hover centering" :
           "Centering IK rejected; holding hover";
         if (response->success) {
@@ -228,11 +280,7 @@ public:
           response->message = "No active placement to hold";
           return;
         }
-        for (auto & waypoint : transfer_waypoints_) {
-          waypoint = position_;
-        }
-        correction_.reset();
-        begin_placement_motion("Guarded placement hold", 0.5);
+        stop_continuous_descent("Coordinator hold");
         response->success = true;
         response->message = "Placement halted at the measured joint pose";
       });
@@ -262,7 +310,7 @@ public:
         response->message = response->success ? "Starting measured handle disengagement" :
           "Disengagement IK rejected; holding release pose";
         if (response->success) {
-          begin_placement_motion("Handle disengagement", 2.5);
+          begin_placement_motion("Handle disengagement", placement_duration(2.5 * placement_speed_scale_));
         }
       });
     retreat_service_ = create_service<std_srvs::srv::Trigger>(
@@ -278,7 +326,7 @@ public:
           "Retreat IK rejected; holding pose";
         if (response->success) {
           retreat_started_ = true;
-          begin_placement_motion("Bay retreat", 6.0);
+          begin_placement_motion("Bay retreat", placement_duration(6.0 * placement_speed_scale_));
         }
       });
     descent_service_ = create_service<std_srvs::srv::Trigger>(
@@ -324,12 +372,145 @@ public:
           begin_placement_motion("Bay descent step", placement_duration(1.5));
         }
       });
+    descent_velocity_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
+      "descent_velocity", rclcpp::QoS(1),
+      [this](geometry_msgs::msg::TwistStamped::ConstSharedPtr command) {
+        descent_velocity_ = command;
+      });
+    continuous_status_service_ = create_service<std_srvs::srv::Trigger>(
+      "continuous_descent_status",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        response->success = continuous_active_;
+        response->message = continuous_active_ ? "Continuous descent active" : continuous_stop_reason_;
+      });
+    continuous_descent_service_ = create_service<std_srvs::srv::Trigger>(
+      "start_continuous_descent",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        if (!place_planned_ || !transfer_reported_ || retreat_started_ || continuous_active_ ||
+          !continuous_command_valid())
+        {
+          response->message = "Continuous descent requires stable hover and fresh bounded feedback";
+          return;
+        }
+        continuous_q_ = transfer_waypoints_.back();
+        if (fk_->JntToCart(continuous_q_, continuous_target_) < 0) {
+          response->message = "Continuous descent FK failed";
+          return;
+        }
+        KDL::Frame measured_start;
+        if (fk_->JntToCart(position_, measured_start) < 0) {
+          response->message = "Continuous descent measured FK failed";
+          return;
+        }
+        // Retain the loaded reference to avoid a step in commanded torque.
+        // The guard measures ADDITIONAL tracking error, relative to this bias.
+        continuous_tracking_bias_ = measured_start.p - continuous_target_.p;
+        RCLCPP_INFO(get_logger(), "Continuous descent initial tracking bias %.2f mm",
+          continuous_tracking_bias_.Norm() * 1000.0);
+        continuous_origin_ = continuous_target_.p;
+        continuous_velocity_ = KDL::Vector::Zero();
+        continuous_qdot_.fill(0.0);
+        continuous_stamp_ = now();
+        continuous_active_ = true;
+        descent_started_ = true;
+        transfer_reported_ = false;
+        continuous_stop_reason_.clear();
+        response->success = true;
+        response->message = "Continuous descent started: max 15 mm/s, lateral servo max 4 mm/s";
+        RCLCPP_INFO(get_logger(), "%s", response->message.c_str());
+      });
     state_ = create_subscription<sensor_msgs::msg::JointState>(
       "joint_state_broadcaster/joint_states", rclcpp::SensorDataQoS().keep_last(1),
       [this](sensor_msgs::msg::JointState::ConstSharedPtr state) { update(*state); });
   }
 
 private:
+  bool continuous_command_valid() const
+  {
+    if (!descent_velocity_ || !ready_pose_ || !joint_stamp_) { return false; }
+    const auto fresh = [this](const auto & stamp) {
+        const double age = (now() - rclcpp::Time(stamp, get_clock()->get_clock_type())).seconds();
+        return age >= 0.0 && age <= 0.25;
+      };
+    const auto & v = descent_velocity_->twist;
+    const double joint_age = (now() - *joint_stamp_).seconds();
+    return descent_velocity_->header.frame_id == "iiwa_link_0" &&
+      ready_pose_->header.frame_id == "iiwa_link_0" &&
+      fresh(descent_velocity_->header.stamp) && fresh(ready_pose_->header.stamp) &&
+      joint_age >= 0.0 && joint_age <= 0.25 &&
+      std::isfinite(v.linear.x) && std::isfinite(v.linear.y) && std::isfinite(v.linear.z) &&
+      std::hypot(v.linear.x, v.linear.y) <= 0.00401 &&
+      v.linear.z >= -0.01501 && v.linear.z <= 0.0 &&
+      v.angular.x == 0.0 && v.angular.y == 0.0 && v.angular.z == 0.0;
+  }
+
+  void stop_continuous_descent(const std::string & reason)
+  {
+    continuous_active_ = false;
+    continuous_stop_reason_ = reason;
+    continuous_velocity_ = KDL::Vector::Zero();
+    continuous_qdot_.fill(0.0);
+    for (auto & waypoint : transfer_waypoints_) { waypoint = position_; }
+    correction_.reset();
+    begin_placement_motion("Guarded placement hold", 0.5);
+  }
+
+  void update_continuous_descent(const rclcpp::Time & stamp)
+  {
+    if (!continuous_active_) { return; }
+    const double dt = (stamp - continuous_stamp_).seconds();
+    if (!continuous_command_valid() || dt < 0.0 || dt > 0.2) {
+      stop_continuous_descent("Continuous descent stopped: stale feedback or clock discontinuity");
+      RCLCPP_ERROR(get_logger(), "%s", continuous_stop_reason_.c_str());
+      return;
+    }
+    if (dt < 0.02) { return; }  // IK at at most 50 Hz; effort feedback retains its own rate.
+    const auto & command = descent_velocity_->twist.linear;
+    KDL::Vector velocity(command.x, command.y, command.z);
+    for (unsigned int axis = 0; axis < 3; ++axis) {
+      const double acceleration = axis == 2 ? 0.04 : 0.01;
+      velocity[axis] = continuous_velocity_[axis] + std::clamp(
+        velocity[axis] - continuous_velocity_[axis], -acceleration * dt, acceleration * dt);
+    }
+    auto target = continuous_target_;
+    target.p = target.p + velocity * dt;
+    const auto travel = target.p - continuous_origin_;
+    KDL::Frame measured;
+    if (travel.z() < -0.080 || std::hypot(travel.x(), travel.y()) > 0.015 ||
+      fk_->JntToCart(position_, measured) < 0 ||
+      (measured.p - continuous_target_.p - continuous_tracking_bias_).Norm() > 0.008)
+    {
+      stop_continuous_descent("Continuous descent stopped: travel or tracking bound exceeded");
+      return;
+    }
+    KDL::JntArray solution(joint_count);
+    KDL::ChainIkSolverPos_LMA ik(chain_);
+    KDL::Frame actual;
+    bool valid = ik.CartToJnt(continuous_q_, target, solution) >= 0 &&
+      fk_->JntToCart(solution, actual) >= 0;
+    if (valid) {
+      const auto residual = KDL::diff(actual, target);
+      valid = residual.vel.Norm() <= 0.0001 && residual.rot.Norm() <= 0.001;
+    }
+    for (std::size_t i = 0; valid && i < joint_count; ++i) {
+      valid = std::isfinite(solution(i)) && solution(i) >= lower_[i] && solution(i) <= upper_[i] &&
+        std::abs(solution(i) - continuous_q_(i)) <= 0.8 * velocity_limit_[i] * dt;
+    }
+    if (!valid) {
+      stop_continuous_descent("Continuous descent stopped: IK or joint velocity/position limit");
+      return;
+    }
+    for (std::size_t i = 0; i < joint_count; ++i) {
+      continuous_qdot_[i] = (solution(i) - continuous_q_(i)) / dt;
+    }
+    continuous_q_ = solution;
+    continuous_target_ = target;
+    continuous_velocity_ = velocity;
+    continuous_stamp_ = stamp;
+  }
+
   KDL::Vector segment_delta() const
   {
     return machine_approach_demo_ ? KDL::Vector(0.0, 0.0, -machine_approach_mm / 1000.0) : KDL::Vector(0.0, 0.0, -0.03);
@@ -505,7 +686,7 @@ private:
 
   double placement_duration(double nominal) const
   {
-    double duration = nominal / placement_speed_scale_;
+    double duration = nominal / (placement_speed_scale_ * motion_speed_scale_);
     // Cubic time scaling has peak index rate 1.5 * steps / duration.
     for (std::size_t k = 1; k <= transfer_steps; ++k) {
       for (std::size_t j = 0; j < joint_count; ++j) {
@@ -532,7 +713,7 @@ private:
     RCLCPP_INFO(get_logger(), "%s reference duration %.2f simulated seconds", label.c_str(), duration);
   }
 
-  bool plan_translation(const KDL::Vector & delta, bool measured_start = false)
+  bool plan_translation(const KDL::Vector & delta, bool measured_start = false, double yaw = 0.0)
   {
     auto planned = transfer_waypoints_;
     // Loaded placement retains its reference so geometric corrections can
@@ -546,7 +727,13 @@ private:
     KDL::ChainIkSolverPos_LMA ik(chain_);
     for (std::size_t k = 1; k <= transfer_steps; ++k) {
       auto target = start;
-      target.p = start.p + delta * (static_cast<double>(k) / transfer_steps);
+      const double fraction = static_cast<double>(k) / transfer_steps;
+      target.p = start.p + delta * fraction;
+      if (std::abs(yaw) > 1e-12) {
+        target.M = KDL::Rotation::RotZ(yaw * fraction) * start.M;
+        const KDL::Vector tcp_offset(0.0, 0.0, 0.080);
+        target.p = target.p + start.M * tcp_offset - target.M * tcp_offset;
+      }
       auto & solution = planned[k];
       const auto & previous = planned[k - 1];
       KDL::Frame actual;
@@ -587,7 +774,24 @@ private:
     }
 
     const rclcpp::Time stamp(state.header.stamp, RCL_ROS_TIME);
-    if (!start_ || stamp < *start_) {
+    const bool clock_reset = joint_stamp_ && stamp < *joint_stamp_;
+    const double payload_dt = joint_stamp_ && !clock_reset ?
+      std::clamp((stamp - *joint_stamp_).seconds(), 0.0, 0.05) : 0.0;
+    joint_stamp_ = stamp;
+    max_joint_speed_ = 0.0;
+    for (const double value : velocity) {
+      max_joint_speed_ = std::max(max_joint_speed_, std::abs(value));
+    }
+    if (clock_reset) {
+      continuous_active_ = false;
+      continuous_stop_reason_ = "Simulation clock reset";
+      payload_mass_ = payload_target_mass_ = 0.0;
+      payload_state_ = "empty";
+    }
+    // At most 2 kg/s: any allowed payload takes at most 0.5 simulated seconds.
+    payload_mass_ += std::clamp(payload_target_mass_ - payload_mass_,
+      -2.0 * payload_dt, 2.0 * payload_dt);
+    if (!start_ || stamp < *start_ || clock_reset) {
       start_ = stamp;
       initial_ = position_;
       plan_attempted_ = false;
@@ -642,7 +846,8 @@ private:
       plan_segment();
       segment_stamp_ = stamp;
     }
-    const double ramp_duration = machine_pregrasp_demo_ ? 12.0 : 4.0;
+    const double ramp_duration = (machine_pregrasp_demo_ ? 12.0 : 4.0) / motion_speed_scale_;
+    const double segment_duration = 5.0 / motion_speed_scale_;
     const double progress = std::clamp(elapsed / ramp_duration, 0.0, 1.0);
     const double blend = progress * progress * (3.0 - 2.0 * progress);
     const double blend_rate = 6.0 * progress * (1.0 - progress) / ramp_duration;
@@ -656,7 +861,7 @@ private:
         RCLCPP_INFO(get_logger(), "Extraction gains: Kp %.2f, Kd %.2f",
           extraction_kp_, 2.0 * std::sqrt(extraction_kp_));
       }
-      const double duration = 5.0 * std::max(1.0, extraction_distance_mm_ / machine_approach_mm);
+      const double duration = 5.0 * std::max(1.0, extraction_distance_mm_ / machine_approach_mm) / motion_speed_scale_;
       const double t = (stamp - *extraction_start_).seconds();
       const double v = std::clamp(t / duration, 0.0, 1.0);
       const double reverse_steps = segment_steps * extraction_distance_mm_ / machine_approach_mm;
@@ -675,6 +880,7 @@ private:
     }
     const int k = std::min(static_cast<int>(std::floor(index)), static_cast<int>(segment_steps) - 1);
     const double fraction = index - k;
+    update_continuous_descent(stamp);
     double transfer_index = 0.0;
     double transfer_rate = 0.0;
     if (transfer_requested_) {
@@ -705,7 +911,7 @@ private:
           tcp.z() - motion_start_tcp_->p.z() >= 0.070 &&
           std::hypot(tcp.x() - motion_start_tcp_->p.x(), tcp.y() - motion_start_tcp_->p.y()) <= 0.010 &&
           KDL::diff(motion_start_tcp_->M, actual.M).Norm() <= 0.03);
-        if (elapsed_transfer >= duration && endpoint_ok && withdrawn && fresh_sequence)
+        if (!continuous_active_ && elapsed_transfer >= duration && endpoint_ok && withdrawn && fresh_sequence)
         {
           // Use a sustained pose window. Differentiating successive FK
           // samples amplified Gazebo joint jitter at small sampling periods.
@@ -761,21 +967,46 @@ private:
         desired = start + (transfer_index - transfer_k) * increment;
         desired_velocity = transfer_rate * increment;
       }
+      if (continuous_active_) {
+        desired = continuous_q_(i);
+        desired_velocity = continuous_qdot_[i];
+      }
       const double error = desired - position_(i);
       const double velocity_error = desired_velocity - velocity[i];
       acceleration[i] = active_kp * error + active_kd * velocity_error; //PD in azione
     }
 
+    payload_gravity_.data.setZero();
+    if (payload_mass_ > 0.0) {
+      KDL::Frame tip_pose;
+      if (fk_->JntToCart(position_, tip_pose) < 0 ||
+        jacobian_solver_->JntToJac(position_, payload_jacobian_) < 0)
+      {
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 2000, "Payload kinematics failed");
+        return;
+      }
+      cartridge_sim::payload_gravity(payload_jacobian_, tip_pose.M, payload_center_,
+        payload_mass_, payload_gravity_);
+    }
+    std_msgs::msg::Float64MultiArray payload_message;
+    payload_message.data.resize(joint_count);
     std_msgs::msg::Float64MultiArray torque;
     torque.data.resize(joint_count);
     for (std::size_t i = 0; i < joint_count; ++i) {
-      double reference = gravity_(i);
+      double reference = gravity_(i) + payload_gravity_(i);
+      payload_message.data[i] = payload_gravity_(i);
       for (std::size_t j = 0; j < joint_count; ++j) {
         reference += inertia_(i, j) * acceleration[j];
       }
       torque.data[i] = std::clamp(reference, -limit[i], limit[i]);
+      if (reference != torque.data[i]) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "Effort saturation on A%zu: requested %.3f, commanded %.3f Nm", i + 1,
+          reference, torque.data[i]);
+      }
     }
     command_->publish(torque);
+    payload_torque_pub_->publish(payload_message);
 
     if (machine_pregrasp_demo_ && !machine_approach_demo_ && !reported_final_ && elapsed >= ramp_duration + 3.0) {
       KDL::Frame flange;
@@ -871,6 +1102,7 @@ private:
   std::optional<rclcpp::Time> last_placement_stamp_;
   std::optional<rclcpp::Time> stable_since_;
   double motion_duration_{18.0};
+  double motion_speed_scale_{1.0};
   double placement_speed_scale_{1.0};
   std::string motion_label_{"Transfer arc"};
   geometry_msgs::msg::PoseStamped::ConstSharedPtr correction_;
@@ -901,9 +1133,34 @@ private:
   std::array<double, joint_count> upper_{};
   std::array<double, joint_count> velocity_limit_{};
   std::array<std::string, joint_count> names_;
+  bool continuous_active_{false};
+  std::string continuous_stop_reason_{"Continuous descent not started"};
+  rclcpp::Time continuous_stamp_{0, 0, RCL_ROS_TIME};
+  KDL::Frame continuous_target_;
+  KDL::Vector continuous_tracking_bias_;
+  KDL::Vector continuous_origin_;
+  KDL::Vector continuous_velocity_;
+  KDL::JntArray continuous_q_{joint_count};
+  std::array<double, joint_count> continuous_qdot_{};
+  geometry_msgs::msg::TwistStamped::ConstSharedPtr descent_velocity_;
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr descent_velocity_subscription_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr continuous_descent_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr continuous_status_service_;
   KDL::JntArray position_{joint_count};
   KDL::JntArray initial_{joint_count};
   KDL::JntArray gravity_{joint_count};
+  KDL::JntArray payload_gravity_{joint_count};
+  KDL::Jacobian payload_jacobian_{joint_count};
+  KDL::Vector payload_center_{0.0, 0.0, 0.0};
+  double payload_mass_{0.0};
+  double payload_target_mass_{0.0};
+  double max_joint_speed_{0.0};
+  std::string payload_state_{"empty"};
+  std::string tip_frame_;
+  std::optional<rclcpp::Time> joint_stamp_;
+  std::unique_ptr<KDL::ChainJntToJacSolver> jacobian_solver_;
+  rclcpp::Service<cartridge_sim::srv::SetPayload>::SharedPtr payload_service_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr payload_torque_pub_;
   KDL::JntSpaceInertiaMatrix inertia_{joint_count};
   // ChainDynParam retains a reference to this chain.
   KDL::Chain chain_;

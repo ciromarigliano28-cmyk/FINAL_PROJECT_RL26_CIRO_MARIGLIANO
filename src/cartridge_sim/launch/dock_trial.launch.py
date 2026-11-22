@@ -11,6 +11,10 @@ from launch_ros.substitutions import FindPackageShare
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument('motion_speed_scale', default_value='1.0',
+                              choices=['1.0', '1.25', '1.5', '1.75', '2.0'],
+                              description='Robot motion speed multiplier; 1.0 restores baseline'),
+        DeclareLaunchArgument('navigation_timeout_sim', default_value='120.0'),
         DeclareLaunchArgument('hold_exchange', default_value='false'),
         DeclareLaunchArgument('inject_loss', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='true'),
@@ -21,10 +25,11 @@ def generate_launch_description():
             PythonLaunchDescriptionSource(PathJoinSubstitution([
                 FindPackageShare('cartridge_sim'), 'launch', 'dock_perception.launch.py',
             ])),
-            launch_arguments={
+            launch_arguments={'motion_speed_scale': LaunchConfiguration('motion_speed_scale'),
                 'rviz': LaunchConfiguration('rviz'),
                 'rviz_profile': LaunchConfiguration('rviz_profile'),
                 'validate_pose': 'true',
+                'phase_controlled': 'true',
             }.items(),
         ),
         Node(
@@ -32,6 +37,9 @@ def generate_launch_description():
             executable='dock_trial.py',
             parameters=[{
                 'use_sim_time': True,
+                'motion_speed_scale': ParameterValue(LaunchConfiguration('motion_speed_scale'), value_type=float),
+                'navigation_timeout_sim': ParameterValue(
+                    LaunchConfiguration('navigation_timeout_sim'), value_type=float),
                 'hold_exchange': ParameterValue(LaunchConfiguration('hold_exchange'), value_type=bool),
                 'inject_loss': ParameterValue(LaunchConfiguration('inject_loss'), value_type=bool),
             }],

@@ -13,6 +13,10 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     simulation = FindPackageShare('cartridge_sim')
     return LaunchDescription([
+        DeclareLaunchArgument('motion_speed_scale', default_value='1.0',
+                              choices=['1.0', '1.25', '1.5', '1.75', '2.0'],
+                              description='Robot motion speed multiplier; 1.0 restores baseline'),
+        DeclareLaunchArgument('phase_controlled', default_value='false'),
         DeclareLaunchArgument(
             'dock_standoff', default_value='0.66',
             description='Desired base-to-rib-plane distance in meters.',
@@ -51,12 +55,14 @@ def generate_launch_description():
             PythonLaunchDescriptionSource(PathJoinSubstitution([
                 simulation, 'launch', 'navigation.launch.py',
             ])),
+            launch_arguments={'motion_speed_scale': LaunchConfiguration('motion_speed_scale')}.items(),
         ),
         Node(
             package='cartridge_sim',
             executable='dock_perception.py',
             parameters=[{
                 'use_sim_time': True,
+                'phase_controlled': ParameterValue(LaunchConfiguration('phase_controlled'), value_type=bool),
                 'dock_standoff': ParameterValue(
                     LaunchConfiguration('dock_standoff'), value_type=float),
                 'compare_upright': ParameterValue(

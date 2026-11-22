@@ -130,7 +130,8 @@ def main():
     from cv_bridge import CvBridge, CvBridgeError
     from geometry_msgs.msg import PoseArray, PoseStamped, TransformStamped
     from rclpy.node import Node
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy, ReliabilityPolicy
+    from std_msgs.msg import Bool
     from sensor_msgs.msg import CameraInfo, Image
     from tf2_ros import TransformBroadcaster
 
@@ -147,17 +148,50 @@ def main():
                 self.comparison = self.create_publisher(PoseArray, '/carrier/dock/pose_comparison', 1)
             self.info = None
             self.pedestal_missing = None
-            self.create_subscription(CameraInfo, '/carrier/dock_camera/camera_info',
-                                     self.on_info, qos_profile_sensor_data)
-            self.create_subscription(Image, '/carrier/dock_camera/image_raw',
-                                     self.on_image, qos_profile_sensor_data)
+            self.image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            self.camera_subscriptions = []
+            self.enabled = False
+            phase_controlled = self.declare_parameter('phase_controlled', False).value
+            if phase_controlled:
+                self.create_subscription(Bool, '/carrier/dock/vision_enabled',
+                    lambda msg: self.enable_vision(msg.data),
+                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                self.get_logger().info('Dock vision idle during navigation')
+            else:
+                self.enable_vision(True)
             self.overlay = self.create_publisher(Image, '/carrier/dock/overlay', 1)
             self.pose = self.create_publisher(PoseStamped, '/carrier/dock/pedestal_pose', 1)
+
+        def enable_vision(self, enabled):
+            if enabled == self.enabled:
+                return
+            self.enabled = enabled
+            if enabled:
+                self.camera_subscriptions = [
+                    self.create_subscription(CameraInfo, '/carrier/dock_camera/camera_info',
+                                             self.on_info, self.image_qos),
+                    self.create_subscription(Image, '/carrier/dock_camera/image_raw',
+                                             self.on_image, self.image_qos)]
+            else:
+                for subscription in self.camera_subscriptions:
+                    self.destroy_subscription(subscription)
+                self.camera_subscriptions.clear()
+                self.info = None
+                self.pedestal_missing = None
+            self.get_logger().info('Dock vision ' + ('ON' if enabled else 'OFF'))
 
         def on_info(self, info):
             self.info = info
 
         def on_image(self, msg):
+            if not self.enabled:
+                return
+            stamp_ns = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+            age_ns = self.get_clock().now().nanoseconds - stamp_ns
+            if not 0 <= age_ns <= 350_000_000:
+                self.get_logger().warning('Dock image too old; skipping queued frame',
+                                          throttle_duration_sec=5.0)
+                return
             try:
                 image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8').copy()
             except CvBridgeError as error:

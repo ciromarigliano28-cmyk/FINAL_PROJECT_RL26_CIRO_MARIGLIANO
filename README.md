@@ -70,7 +70,9 @@ Inside the container:
 
 ```bash
 set -o pipefail
-ros2 launch cartridge_sim cooperative_pickup_trial.launch.py rviz:=false \
+ros2 launch cartridge_sim cooperative_pickup_trial.launch.py \
+  rviz:=false continuous_descent:=false payload_compensation:=false \
+  docking_speed_scale:=1.75 arm_speed_scale:=3.0 \
   2>&1 | tee /tmp/cartridge_deposit_trial.log
 ```
 
@@ -104,10 +106,41 @@ including two disengagement corrections. Navigation and docking precede that
 timer. This records one passing full cycle; repeatability over different docking
 outcomes is still to be measured.
 
-`placement_speed_scale` defaults to `1.2` in this launch. It shortens transfer,
-centering and descent references, subject to joint velocity limits. Use
-`placement_speed_scale:=1.0` for slower timing. Settling is checked from feedback.
-To open RViz, use `rviz:=true`.
+The current configuration was also completed successfully on 22 November 2026
+with **carrier speed 1.75× and arm speed 3×**. These are motion multipliers,
+not simulation-clock acceleration. The full cycle at carrier speed 2× lost
+the visual docking target near the pedestal; 1.75× is retained for the carrier.
+The arm reached 3× successfully with stepped descent and payload compensation
+disabled. These results record passing trials, not a repeatability study.
+
+### Configure the motion speeds
+
+| Argument | Default | Use |
+| --- | --- | --- |
+| `docking_speed_scale` | `motion_speed_scale` | Carrier navigation, visual docking and final approach; use `1.75`. |
+| `arm_speed_scale` | `motion_speed_scale` | Arm approach, pickup, transfer, centering, stepped descent and withdrawal; use `3.0`. |
+| `motion_speed_scale` | `1.0` | Common fallback when the two separate multipliers are omitted. |
+| `placement_speed_scale` | `1.2` | Additional transfer, centering and stepped-descent scaling, within `0.5–1.25`. |
+| `continuous_descent` | `true` | Use `false` for the validated descent in steps of at most 5 mm. |
+| `payload_compensation` | `false` | Optional gravity-only payload trial; keep disabled for this configuration. |
+| `rviz` | `true` | Use `false` to reduce display load. |
+
+The separate carrier multiplier accepts `1.0`, `1.25`, `1.5`, `1.75`, `2.0`;
+the arm also accepts `2.25`, `2.5`, `2.75`, `3.0`. To reproduce the earlier
+motion timings, set both multipliers to `1.0`, keeping `placement_speed_scale`
+at `1.2`. Joint velocity limits can lengthen placement references. Stability,
+gripper and support checks are not shortened by the speed multiplier.
+
+At the intermediate common multiplier of 1.25×, grasp-to-deposit took
+**69.1 simulated seconds**, with a **17.60 s stepped descent**, **3.15 mm
+hook clearance** and **80.7 mm withdrawal**. No exact duration is recorded
+here for the successful 3× arm trial.
+
+Dock perception runs after the Nav2 approach. Once the visual reference for
+the straight final approach is captured, image processing is switched off and
+odometry tracks the remaining motion. Navigation timeouts distinguish simulated
+time from wall time, so a slow simulation does not exhaust a 120-second
+navigation allowance after only 35 simulated seconds.
 
 Keep the log before exiting the container. From a host terminal:
 
@@ -376,7 +409,8 @@ They reproduce the full launch while exposing the subsystems separately.
 **Terminal A — carrier**
 
 ```bash
-ros2 launch cartridge_sim dock_trial.launch.py hold_exchange:=true rviz:=false
+ros2 launch cartridge_sim dock_trial.launch.py hold_exchange:=true rviz:=false \
+  motion_speed_scale:=1.75
 ```
 
 **Terminal B — arm in the existing world**
@@ -384,7 +418,7 @@ ros2 launch cartridge_sim dock_trial.launch.py hold_exchange:=true rviz:=false
 ```bash
 ros2 launch cartridge_sim iiwa_mount.launch.py start_workshop:=false \
   command_interface:=effort machine_approach_demo:=true open_gripper:=true \
-  extraction_distance_mm:=80.0 placement_speed_scale:=1.2
+  extraction_distance_mm:=80.0 placement_speed_scale:=1.2 motion_speed_scale:=3.0
 ```
 
 Start B while the carrier navigates. Wait for `Carrier final approach complete`
@@ -404,7 +438,8 @@ The carrier should be stopped. `ready_pose` must be refreshed continuously in
 ```bash
 ros2 run cartridge_sim measure_extraction.py --ros-args \
   -p use_sim_time:=true -p automatic:=true -p wait_for_dock:=true \
-  -p pickup_lift:=true -p extraction_distance_mm:=80.0
+  -p pickup_lift:=true -p extraction_distance_mm:=80.0 -p continuous_descent:=false \
+  -p payload_compensation:=false
 ```
 
 Start from a fresh trial so pickup has not already been requested. The
@@ -463,6 +498,8 @@ Gazebo poses and TCP transforms; local docking uses the camera.
 | `scripts/dock_trial.py`, `visual_dock.py` | Navigation, docking, recovery and carrier readiness. |
 | `scripts/dock_perception.py`, `check_dock_pose.py` | Visual pose estimation and comparison with Gazebo. |
 | `urdf/workshop_iiwa.urdf.xacro` | Arm mount and gripper geometry. |
+| `scripts/navigation_wait.py`, `docking_timing.py` | Simulated-time deadlines and visual-target freshness. |
+| `config/dock_camera_bridge.yaml` | Lazy carrier image delivery. |
 | `config/iiwa_mount_controllers.yaml` | Controller interfaces and gains. |
 | `worlds/workshop.sdf` | Workshop, machine, carrier and cartridges. |
 

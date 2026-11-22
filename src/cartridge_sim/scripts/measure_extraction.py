@@ -7,6 +7,8 @@ import time
 
 import numpy as np
 import rclpy
+from descent_profile import descent_velocity
+from navigation_wait import NavigationWait
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
@@ -34,6 +36,8 @@ class ExtractionMeasurement(Node):
         self.extraction_distance_mm = self.declare_parameter('extraction_distance_mm', 32.0).value
         self.automatic = self.declare_parameter('automatic', False).value
         self.wait_for_dock = self.declare_parameter('wait_for_dock', False).value
+        self.continuous_descent = self.declare_parameter('continuous_descent', True).value
+        self.payload_compensation = self.declare_parameter('payload_compensation', False).value
         self.pickup_lift = self.declare_parameter('pickup_lift', False).value
         self.lift_samples = deque(maxlen=100)
         self.capture_enabled = not self.automatic
@@ -222,6 +226,47 @@ def run_automatic(node):
         wait_until(lambda: (node.get_clock().now() - start).nanoseconds >= seconds * 1e9,
                    f'{seconds} simulated seconds', timeout=max(30.0, 5.0 * seconds))
 
+    def set_payload(state):
+        if not node.payload_compensation:
+            return
+        if state not in ('spent', 'empty'):
+            raise RuntimeError('This deposit trial only measures the spent cartridge')
+        from cartridge_sim.srv import SetPayload
+        message = SetPayload.Request()
+        message.state = state
+        message.center.header.frame_id = 'iiwa_open_gripper'
+        message.center.header.stamp = node.get_clock().now().to_msg()
+        if state != 'empty':
+            pose = node.cartridge_truth
+            if pose is None:
+                raise RuntimeError('Payload activation requires synchronized cartridge geometry')
+            stamp = Time.from_msg(pose.header.stamp)
+            if not 0 <= (node.get_clock().now() - stamp).nanoseconds <= 350_000_000:
+                raise RuntimeError('Payload activation refused: stale cartridge pose')
+            try:
+                tip = node.buffer.lookup_transform('world', 'iiwa_open_gripper', stamp)
+            except TransformException as error:
+                raise RuntimeError('Payload activation requires synchronized tip TF') from error
+            rotation = pose.transform.rotation
+            world_com = vector(pose.transform.translation) + rotate(
+                np.array([0.0, -0.00665771, 0.04280492]), vector(rotation), rotation.w)
+            tip_rotation = tip.transform.rotation
+            center = rotate(world_com - vector(tip.transform.translation),
+                            -vector(tip_rotation), tip_rotation.w)
+            message.center.header.stamp = pose.header.stamp
+            message.center.point.x, message.center.point.y, message.center.point.z = map(float, center)
+            # workshop.sdf spent_filter/body; spare_filter has a different mass.
+            message.mass = 0.14062491
+        client = node.create_client(SetPayload, '/iiwa/set_payload')
+        try:
+            response = request(client, message, 'payload ' + state)
+            if not response.success:
+                raise RuntimeError(response.message)
+            node.get_logger().info(response.message)
+        finally:
+            node.destroy_client(client)
+        simulation_wait(0.6)
+
     motion_status = node.create_client(Trigger, '/iiwa/placement_motion_status')
 
     def await_placement_motion(guard=None):
@@ -283,7 +328,16 @@ def run_automatic(node):
         node.create_subscription(
             PoseStamped, '/carrier/exchange/ready_pose', receive_dock_pose, 1)
         node.get_logger().info('Waiting for the stopped carrier and fresh return-bay pose')
-        wait_until(dock_ready, 'confirmed carrier docking', timeout=240.0)
+        # Waiting for a robot mission is measured in simulated time. Short
+        # service/transport waits elsewhere retain their real-time deadlines.
+        docking_wait = NavigationWait(node.get_clock().now().nanoseconds / 1e9,
+                                      time.monotonic(), sim_timeout=120.,
+                                      label='Carrier navigation/docking')
+        while not dock_ready():
+            rclpy.spin_once(node, timeout_sec=0.1)
+            if dock_ready():
+                break
+            docking_wait.check(node.get_clock().now().nanoseconds / 1e9, time.monotonic())
         point = dock_pose.pose.position
         node.get_logger().info(
             f'Carrier ready; return bay in iiwa_link_0: [{point.x:.3f}, {point.y:.3f}, {point.z:.3f}] m')
@@ -348,6 +402,7 @@ def run_automatic(node):
     if clearance_mm < 3.0:
         raise RuntimeError(f'Pickup lift failed: minimum base clearance {clearance_mm:.2f} mm')
     node.get_logger().info(f'Pickup lift PASS: minimum base clearance {clearance_mm:.2f} mm')
+    set_payload('spent')
     if node.wait_for_dock:
         transfer = node.create_client(Trigger, '/iiwa/plan_carrier_place')
         wait_until(transfer.service_is_ready, 'transfer service')
@@ -374,36 +429,39 @@ def run_automatic(node):
         wait_until(centering.service_is_ready, 'centering service')
         wait_until(lambda: correction_pub.get_subscription_count() > 0,
                    'centering correction subscriber')
-        for attempt in range(5):
-            margins, clearance, shift, stamp = node.report_hover(correction=True)
-            if (min(margins) >= 2.0 and min(margins[:2]) >= 14.0
-                    and abs(margins[3] - margins[2]) <= 1.0):
-                break
-            if clearance < 0.005:
-                raise RuntimeError('Centering withheld: hover height insufficient')
-            if (margins[0] + margins[1]) / 2.0 < 2.0:
-                raise RuntimeError('Cartridge longitudinal footprint cannot fit with 2 mm margins')
-            if (margins[2] + margins[3]) / 2.0 < 2.0:
-                raise RuntimeError('Centering cannot provide 2 mm on both sides at this orientation')
-            wait_until(dock_ready, 'fresh carrier pose before centering')
-            command = PoseStamped()
-            command.header.frame_id = 'iiwa_link_0'
-            command.header.stamp = stamp
-            command.pose.position.x = float(shift[0])
-            command.pose.position.y = float(shift[1])
-            command.pose.orientation.w = 1.0
-            send_correction(command)
-            response = request(centering, Trigger.Request(), 'measured centering')
-            if not response.success:
-                raise RuntimeError(response.message)
-            node.get_logger().info(
-                f'Centering {attempt + 1}: arm delta '
-                f'[{shift[0] * 1000:+.2f}, {shift[1] * 1000:+.2f}] mm (Gazebo feedback)')
-            await_placement_motion()
-        margins, clearance, _, _ = node.report_hover(correction=True)
-        if not (min(margins) >= 2.0 and min(margins[:2]) >= 14.0 and clearance >= 0.005):
-            raise RuntimeError('Descent withheld: requires 14 mm longitudinal, 2 mm lateral '
-                               'and 5 mm clearance above the lips')
+        def baseline_centering():
+            for attempt in range(5):
+                margins, clearance, shift, stamp = node.report_hover(correction=True)
+                if (min(margins) >= 2.0 and min(margins[:2]) >= 14.0
+                        and abs(margins[3] - margins[2]) <= 1.0):
+                    break
+                if clearance < 0.005:
+                    raise RuntimeError('Centering withheld: hover height insufficient')
+                if (margins[0] + margins[1]) / 2.0 < 2.0:
+                    raise RuntimeError('Cartridge longitudinal footprint cannot fit with 2 mm margins')
+                if (margins[2] + margins[3]) / 2.0 < 2.0:
+                    raise RuntimeError('Centering cannot provide 2 mm on both sides at this orientation')
+                wait_until(dock_ready, 'fresh carrier pose before centering')
+                command = PoseStamped()
+                command.header.frame_id = 'iiwa_link_0'
+                command.header.stamp = stamp
+                command.pose.position.x = float(shift[0])
+                command.pose.position.y = float(shift[1])
+                command.pose.orientation.w = 1.0
+                send_correction(command)
+                response = request(centering, Trigger.Request(), 'measured centering')
+                if not response.success:
+                    raise RuntimeError(response.message)
+                node.get_logger().info(
+                    f'Centering {attempt + 1}: arm delta '
+                    f'[{shift[0] * 1000:+.2f}, {shift[1] * 1000:+.2f}] mm (Gazebo feedback)')
+                await_placement_motion()
+            margins, clearance, _, _ = node.report_hover(correction=True)
+            entry_ready = (min(margins) >= 2.0 and min(margins[:2]) >= 14.0 and clearance >= .005)
+            if not entry_ready:
+                raise RuntimeError('Descent withheld: requires 14 mm longitudinal, 2 mm lateral '
+                                   'and 5 mm clearance above the lips')
+        baseline_centering()
         descent = node.create_client(Trigger, '/iiwa/lower_cartridge')
         hold = node.create_client(Trigger, '/iiwa/hold_placement')
         wait_until(descent.service_is_ready, 'descent service')
@@ -422,40 +480,127 @@ def run_automatic(node):
                 raise
 
         _, _, initial_low, _ = node.report_hover('Before descent', include_floor=True)
-        requested_travel = 0.0
-        for step_number in range(24):
-            guard_descent()
-            margin_mm, _, low, high = node.report_hover(
-                f'Descent step {step_number}', include_floor=True)
-            if low <= 0.004 and high <= 0.025:
-                break
-            if initial_low - low > 0.080:
-                raise RuntimeError('Descent exceeded 80 mm measured travel')
-            # Approach the floor from measurements, including grasp slip and
-            # steady tracking offset. Leave 3 mm for settling after opening.
-            distance = min(0.005, max(0.0005, low - 0.003))
-            command = PoseStamped()
-            command.header.frame_id = 'iiwa_link_0'
-            command.header.stamp = node.cartridge_truth.header.stamp
-            requested_travel += distance
-            if requested_travel > 0.080 or requested_travel - (initial_low - low + distance) > 0.006:
-                raise RuntimeError(
-                    f'Descent stopped: commanded {requested_travel * 1000:.1f} mm including next step, '
-                    f'measured travel {(initial_low - low) * 1000:.1f} mm before step')
-            if low < 0.003 and high > 0.025:
-                raise RuntimeError('Descent stopped: low corner near floor with opposite corner too high')
-            command.pose.position.z = -distance
-            command.pose.orientation.w = 1.0
-            send_correction(command)
-            response = request(descent, Trigger.Request(), 'measured vertical descent step')
-            if not response.success:
-                raise RuntimeError(response.message)
-            node.get_logger().info(
-                f'Descent feedback {step_number + 1}: down {distance * 1000:.2f} mm; '
-                f'measured floor clearance {low * 1000:.2f} mm')
+        descent_start = node.get_clock().now()
+        if node.continuous_descent:
+            from geometry_msgs.msg import TwistStamped
+
+            stream = node.create_publisher(TwistStamped, '/iiwa/descent_velocity', 1)
+            begin = node.create_client(Trigger, '/iiwa/start_continuous_descent')
+            stream_status = node.create_client(Trigger, '/iiwa/continuous_descent_status')
+            wait_until(begin.service_is_ready, 'continuous descent service')
+            wait_until(stream_status.service_is_ready, 'continuous descent status')
+            wait_until(lambda: stream.get_subscription_count() > 0, 'descent velocity subscriber')
+
+            def publish_velocity():
+                guard_descent()
+                margins, _, shift, stamp = node.report_hover(correction=True, log=False)
+                _, _, low, high = node.report_hover(include_floor=True, log=False)
+                if initial_low - low > 0.080:
+                    raise RuntimeError('Continuous descent exceeded 80 mm measured travel')
+                if low < 0.003 and high > 0.025:
+                    raise RuntimeError('Continuous descent: opposite corner too high near floor')
+                command = TwistStamped()
+                command.header.frame_id = 'iiwa_link_0'
+                # Timestamp of the geometry, not the publication time: stale
+                # measurements must never refresh the C++ watchdog.
+                command.header.stamp = stamp
+                vx, vy, vz = descent_velocity(low, margins, shift)
+                command.twist.linear.x = vx
+                command.twist.linear.y = vy
+                command.twist.linear.z = vz
+                stream.publish(command)
+                return low, high, min(margins)
+
+            try:
+                # Reliable topics and services do not share an arrival order.
+                # Retry only before activation, publishing a fresh command first.
+                deadline = time.monotonic() + 5.0
+                while True:
+                    publish_velocity()
+                    response = request(begin, Trigger.Request(), 'start continuous descent')
+                    if response.success:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(response.message)
+                    rclpy.spin_once(node, timeout_sec=0.02)
+                node.get_logger().info(response.message)
+                last_command = last_status = last_report = -1.0
+                progress_stamp = node.get_clock().now()
+                progress_low = initial_low
+                wall_deadline = time.monotonic() + 180.0
+                while True:
+                    rclpy.spin_once(node, timeout_sec=0.01)
+                    elapsed = (node.get_clock().now() - descent_start).nanoseconds / 1e9
+                    if elapsed < 0.0 or elapsed > 35.0 or time.monotonic() > wall_deadline:
+                        raise RuntimeError('Continuous descent timed out or clock reset')
+                    if elapsed - last_command < 0.04:
+                        continue
+                    low, high, margin = publish_velocity()
+                    last_command = elapsed
+                    if elapsed - last_status >= 0.15:
+                        status = request(stream_status, Trigger.Request(), 'continuous descent watchdog')
+                        if not status.success:
+                            raise RuntimeError(status.message)
+                        last_status = elapsed
+                    if low <= 0.004 and high <= 0.025:
+                        break
+                    if progress_low - low >= 0.0002:
+                        progress_low, progress_stamp = low, node.get_clock().now()
+                    elif (node.get_clock().now() - progress_stamp).nanoseconds > 3e9:
+                        raise RuntimeError('Continuous descent stalled for 3 simulated seconds')
+                    if elapsed - last_report >= 1.0:
+                        node.get_logger().info(
+                            f'Continuous descent: {elapsed:.2f} sim s; floor {low*1000:.2f} mm; '
+                            f'minimum margin {margin:.3f} mm')
+                        last_report = elapsed
+            finally:
+                stopped = request(hold, Trigger.Request(), 'stop continuous descent at measured pose')
+                node.get_logger().info(stopped.message)
+                if not stopped.success:
+                    raise RuntimeError('Continuous descent hold rejected')
+                node.destroy_publisher(stream)
+                node.destroy_client(begin)
+                node.destroy_client(stream_status)
             await_placement_motion(guard=guard_descent)
         else:
-            raise RuntimeError('Descent did not converge after 24 measured steps')
+            requested_travel = 0.0
+            for step_number in range(24):
+                guard_descent()
+                margin_mm, _, low, high = node.report_hover(
+                    f'Descent step {step_number}', include_floor=True)
+                if low <= 0.004 and high <= 0.025:
+                    break
+                if initial_low - low > 0.080:
+                    raise RuntimeError('Descent exceeded 80 mm measured travel')
+                # Approach the floor from measurements, including grasp slip and
+                # steady tracking offset. Leave 3 mm for settling after opening.
+                distance = min(0.005, max(0.0005, low - 0.003))
+                command = PoseStamped()
+                command.header.frame_id = 'iiwa_link_0'
+                command.header.stamp = node.cartridge_truth.header.stamp
+                requested_travel += distance
+                if requested_travel > 0.080 or requested_travel - (initial_low - low + distance) > 0.006:
+                    raise RuntimeError(
+                        f'Descent stopped: commanded {requested_travel * 1000:.1f} mm including next step, '
+                        f'measured travel {(initial_low - low) * 1000:.1f} mm before step')
+                if low < 0.003 and high > 0.025:
+                    raise RuntimeError('Descent stopped: low corner near floor with opposite corner too high')
+                command.pose.position.z = -distance
+                command.pose.orientation.w = 1.0
+                send_correction(command)
+                response = request(descent, Trigger.Request(), 'measured vertical descent step')
+                if not response.success:
+                    raise RuntimeError(response.message)
+                node.get_logger().info(
+                    f'Descent feedback {step_number + 1}: down {distance * 1000:.2f} mm; '
+                    f'measured floor clearance {low * 1000:.2f} mm')
+                await_placement_motion(guard=guard_descent)
+            else:
+                raise RuntimeError('Descent did not converge after 24 measured steps')
+        descent_elapsed = (node.get_clock().now() - descent_start).nanoseconds / 1e9
+        node.get_logger().info(
+            f'Descent completed in {descent_elapsed:.2f} sim s '
+            f'({"continuous" if node.continuous_descent else "stepped"})')
         wait_until(dock_ready, 'fresh return-bay pose before release', timeout=3.0)
         margin_mm, _, low, high = node.report_hover('Descent', include_floor=True)
         if not (margin_mm >= 2.0 and -0.002 <= low <= 0.004 and high <= 0.025):
@@ -617,6 +762,9 @@ def run_automatic(node):
         # One edge may still be settling while the open hooks flank the handle.
         # Confirm support before withdrawal, and full seating once they clear.
         low_start, high_start = wait_for_support('Release support', 0.025, 0.5)
+        if node.payload_compensation:
+            set_payload('empty')
+            low_start, high_start = wait_for_support('Payload unloaded support', 0.025, 0.5)
 
         def guard_retreat():
             low, high = released_geometry()
@@ -696,6 +844,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.05)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

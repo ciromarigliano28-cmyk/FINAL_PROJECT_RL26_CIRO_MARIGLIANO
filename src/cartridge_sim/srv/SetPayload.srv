@@ -1,0 +1,8 @@
+# Caller must verify physical grasp/release. Compensation is gravity only.
+# center is relative to the KDL terminal link, not gripper_tcp or world.
+string state
+float64 mass
+geometry_msgs/PointStamped center
+---
+bool success
+string message

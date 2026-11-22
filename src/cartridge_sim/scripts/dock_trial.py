@@ -10,23 +10,36 @@ from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
+from std_msgs.msg import Bool
 from rclpy.time import Time
 from tf2_ros import Buffer, TransformException, TransformListener
 from rclpy.action import ActionClient
 from rclpy.signals import SignalHandlerOptions
 
 from visual_dock import VisualDock
+from navigation_wait import NavigationWait
 
 
 class DockTrial(VisualDock):
     def __init__(self):
         super().__init__()
+        self.vision_enable = self.create_publisher(Bool, '/carrier/dock/vision_enabled',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.set_dock_vision(False)
         self.active = False
         self.drop_until = None
         self.recovered = False
         self.hold_exchange = self.declare_parameter('hold_exchange', False).value
         self.inject_loss = self.declare_parameter('inject_loss', True).value
+        self.navigation_timeout_sim = self.declare_parameter('navigation_timeout_sim', 120.0).value
+        self.navigation_clock_stall_wall = self.declare_parameter('navigation_clock_stall_wall', 20.0).value
+        self.navigation_timeout_wall = self.declare_parameter('navigation_timeout_wall', 900.0).value
+        self.navigation_remaining = None
+
+    def set_dock_vision(self, enabled):
+        self.vision_enable.publish(Bool(data=enabled))
+        self.get_logger().info('Dock camera processing ' + ('ON' if enabled else 'OFF'))
 
     def hold_for_exchange(self):
         publisher = self.create_publisher(PoseStamped, '/carrier/exchange/ready_pose', 1)
@@ -78,6 +91,7 @@ class DockTrial(VisualDock):
                 anchor = (carrier.transform.translation, yaw(carrier.transform.rotation),
                           at_image.transform.translation, yaw(at_image.transform.rotation))
                 self.get_logger().info('Visual docking pose captured; starting straight final approach')
+                self.set_dock_vision(False)
 
             reference, arm_yaw, odom_origin, odom_yaw = anchor
             current = odom.pose.pose
@@ -96,9 +110,9 @@ class DockTrial(VisualDock):
             if distance > 0.006 or abs(yaw_error) > math.radians(1.0):
                 stopped_since = None
                 if not exchange_ready:
-                    command.angular.z = max(-0.13, min(0.13, 1.4 * yaw_error))
+                    command.angular.z = max(-0.13, min(0.13, 1.4 * yaw_error)) * self.motion_speed_scale
                     if abs(yaw_error) <= math.radians(2.0):
-                        command.linear.x = max(0.0, min(0.05, 0.8 * distance))
+                        command.linear.x = max(0.0, min(0.05, 0.8 * distance)) * self.motion_speed_scale
                 self.command.publish(command)
                 continue
             self.command.publish(command)
@@ -165,16 +179,41 @@ class DockTrial(VisualDock):
         goal.pose.header.stamp = self.get_clock().now().to_msg()
         goal.pose.pose.position.x = 4.6
         goal.pose.pose.orientation.w = 1.0
-        request = action.send_goal_async(goal)
+        def on_feedback(message):
+            distance = message.feedback.distance_remaining
+            if math.isfinite(distance):
+                self.navigation_remaining = distance
+
+        request = action.send_goal_async(goal, feedback_callback=on_feedback)
         rclpy.spin_until_future_complete(self, request, timeout_sec=10.0)
         if not request.done() or not request.result().accepted:
             raise RuntimeError('Nav2 goal was not accepted')
         handle = request.result()
+        result = handle.get_result_async()
         try:
-            result = handle.get_result_async()
-            rclpy.spin_until_future_complete(self, result, timeout_sec=120.0)
-            if not result.done() or result.result().status != GoalStatus.STATUS_SUCCEEDED:
-                raise RuntimeError('Nav2 did not reach the approach goal')
+            wait = NavigationWait(self.get_clock().now().nanoseconds / 1e9, time.monotonic(),
+                                  self.navigation_timeout_sim, self.navigation_clock_stall_wall,
+                                  self.navigation_timeout_wall)
+            last_report = time.monotonic()
+            while rclpy.ok() and not result.done():
+                rclpy.spin_once(self, timeout_sec=0.1)
+                if result.done():
+                    break
+                wall_now = time.monotonic()
+                sim_elapsed, wall_elapsed = wait.check(
+                    self.get_clock().now().nanoseconds / 1e9, wall_now)
+                if wall_now - last_report >= 10.0:
+                    remaining = ('awaiting feedback' if self.navigation_remaining is None else
+                                 f'{self.navigation_remaining:.3f} m remaining')
+                    self.get_logger().info(
+                        f'Nav2 approach: {sim_elapsed:.1f} sim s / {wall_elapsed:.1f} wall s; {remaining}')
+                    last_report = wall_now
+            if not result.done():
+                raise RuntimeError('Nav2 approach interrupted')
+            sim_elapsed = self.get_clock().now().nanoseconds / 1e9 - wait.sim_start
+            if result.result().status != GoalStatus.STATUS_SUCCEEDED:
+                raise RuntimeError(f'Nav2 approach ended with action status {result.result().status} '
+                                   f'after {sim_elapsed:.1f} sim s (4=success, 5=canceled, 6=aborted)')
         finally:
             if not result.done():
                 cancel = handle.cancel_goal_async()
@@ -187,6 +226,7 @@ def main():
     try:
         node.navigate()
         node.get_logger().info('Nav2 succeeded; starting visual docking')
+        node.set_dock_vision(True)
         node.started = time.monotonic()
         node.sim_started = None
         node.active = True
@@ -203,11 +243,14 @@ def main():
         node.get_logger().info('Dock trial PASS: ' + node.result)
         if node.hold_exchange:
             node.hold_for_exchange()
+        else:
+            node.set_dock_vision(False)
         return 0
     except (RuntimeError, KeyboardInterrupt) as error:
         node.get_logger().error(f'Dock trial incomplete: {error}')
         return 1
     finally:
+        node.set_dock_vision(False)
         if node.active and rclpy.ok():
             for _ in range(3):
                 node.command.publish(Twist())

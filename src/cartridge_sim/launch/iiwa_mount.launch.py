@@ -57,6 +57,7 @@ def generate_launch_description():
         parameters=[{
             'robot_description': description,
             'use_sim_time': True,
+                'motion_speed_scale': ParameterValue(LaunchConfiguration('motion_speed_scale'), value_type=float),
             'placement_speed_scale': ParameterValue(
                 LaunchConfiguration('placement_speed_scale'), value_type=float
             ),
@@ -101,6 +102,9 @@ def generate_launch_description():
         return [LogInfo(msg='Failed to spawn workshop_iiwa in the workshop.')]
 
     return LaunchDescription([
+        DeclareLaunchArgument('motion_speed_scale', default_value='1.0',
+                              choices=['1.0', '1.25', '1.5', '1.75', '2.0', '2.25', '2.5', '2.75', '3.0'],
+                              description='Robot motion speed multiplier; 1.0 restores baseline'),
         DeclareLaunchArgument('command_interface', default_value='position',
                               choices=['position', 'effort']),
         DeclareLaunchArgument('open_gripper', default_value='false'),
@@ -118,7 +122,7 @@ def generate_launch_description():
                 PathJoinSubstitution([share, 'launch', 'workshop.launch.py'])
             ),
             condition=IfCondition(LaunchConfiguration('start_workshop')),
-            launch_arguments={'gz_args': LaunchConfiguration('gz_args')}.items(),
+            launch_arguments={'motion_speed_scale': LaunchConfiguration('motion_speed_scale'), 'gz_args': LaunchConfiguration('gz_args')}.items(),
         ),
         Node(
             package='robot_state_publisher',

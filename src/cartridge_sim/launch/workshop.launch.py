@@ -57,11 +57,11 @@ def generate_launch_description():
             package='ros_gz_bridge',
             executable='parameter_bridge',
             name='dock_camera_bridge',
-            arguments=[
-                '/carrier/dock_camera/image_raw@sensor_msgs/msg/Image[ignition.msgs.Image',
-                '/carrier/dock_camera/camera_info@sensor_msgs/msg/CameraInfo[ignition.msgs.CameraInfo',
-            ],
-            parameters=[{'override_frame_id': 'carrier/base_link/dock_camera'}],
+            parameters=[{
+                'config_file': PathJoinSubstitution([
+                    FindPackageShare('cartridge_sim'), 'config', 'dock_camera_bridge.yaml']),
+                'override_frame_id': 'carrier/base_link/dock_camera',
+            }],
             output='screen',
         ),
         Node(

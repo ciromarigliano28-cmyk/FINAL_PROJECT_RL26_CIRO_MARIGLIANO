@@ -1,0 +1,12 @@
+- ros_topic_name: /carrier/dock_camera/image_raw
+  gz_topic_name: /carrier/dock_camera/image_raw
+  ros_type_name: sensor_msgs/msg/Image
+  gz_type_name: ignition.msgs.Image
+  direction: GZ_TO_ROS
+  lazy: true
+- ros_topic_name: /carrier/dock_camera/camera_info
+  gz_topic_name: /carrier/dock_camera/camera_info
+  ros_type_name: sensor_msgs/msg/CameraInfo
+  gz_type_name: ignition.msgs.CameraInfo
+  direction: GZ_TO_ROS
+  lazy: true
