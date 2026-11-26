@@ -12,15 +12,21 @@ from rclpy.qos import qos_profile_sensor_data
 from docking_timing import target_stale, recovery_timing
 
 
+def align_heading(yaw_error):
+    if abs(yaw_error) <= math.radians(4):
+        return 0.0
+    return max(-0.18, min(0.18, yaw_error))
+
+
 def steering(x, y, yaw, aligning):
     distance = math.hypot(x, y)
     if aligning and distance > 0.07:
         aligning = False
     aligning = aligning or distance <= 0.07
     if aligning:
-        if distance <= 0.07 and abs(yaw) <= math.radians(4):
-            return (0.0, 0.0), aligning, 'Docking reached visual tolerances'
-        return (0.0, max(-0.18, min(0.18, yaw))), aligning, None
+        angular = align_heading(yaw)
+        result = None if angular else 'Docking reached visual tolerances'
+        return (0.0, angular), aligning, result
     bearing = math.atan2(y, x)
     if abs(bearing) > math.radians(65):
         return None, aligning, 'Exchange goal is outside the forward approach sector'
@@ -29,11 +35,19 @@ def steering(x, y, yaw, aligning):
 
 
 class VisualDock(Node):
-    def __init__(self):
-        super().__init__('visual_dock')
-        self.command = self.create_publisher(Twist, '/cmd_vel', 1)
+    def __init__(self, node_name='visual_dock'):
+        super().__init__(node_name)
+        command_topic = self.declare_parameter('command_topic', '/cmd_vel').value
+        self.command = self.create_publisher(Twist, command_topic, 1)
         self.create_subscription(PoseStamped, '/carrier/dock/exchange_goal',
                                  self.on_goal, qos_profile_sensor_data)
+        self.motion_speed_scale = self.declare_parameter('motion_speed_scale', 1.0).value
+        if not math.isfinite(self.motion_speed_scale) or not 1.0 <= self.motion_speed_scale <= 2.0:
+            raise ValueError('motion_speed_scale must be within [1.0, 2.0]')
+        self.standoff = self.declare_parameter('dock_standoff', 0.66).value
+        self.reset_tracking()
+
+    def reset_tracking(self):
         self.started = time.monotonic()
         self.sim_started = None
         self.last_received = None
@@ -46,10 +60,6 @@ class VisualDock(Node):
         self.clock_progress_wall = self.started
         self.recovery_frames = 0
         self.recovery_turn = 0.0
-        self.motion_speed_scale = self.declare_parameter('motion_speed_scale', 1.0).value
-        if not math.isfinite(self.motion_speed_scale) or not 1.0 <= self.motion_speed_scale <= 2.0:
-            raise ValueError('motion_speed_scale must be within [1.0, 2.0]')
-        self.standoff = self.declare_parameter('dock_standoff', 0.66).value
         self.result = None
         self.success = False
         self.settle_until = None

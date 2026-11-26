@@ -1,9 +1,9 @@
 # Collaborative Cartridge Replacement
 
-A mobile carrier docks beside a fixed KUKA iiwa. The arm picks up the spent
-cartridge from the machine, places it in the carrier's empty bay, opens the
-gripper and withdraws. This sequence has been completed in Gazebo. Picking up the
-spare, installing it and returning the carrier to base are the next steps.
+A mobile carrier shuttles cartridges between a machine and a charging station.
+At the machine, a fixed KUKA iiwa exchanges the spent cartridge for a charged
+one. A second KUKA reloads the carrier at the charger. The single-station trial
+isolates removal of the spent cartridge and its deposit in the carrier.
 
 The project uses ROS 2 Humble and Gazebo Fortress in Docker. Nav2 handles the
 approach around the island. RGB vision guides the final docking using the
@@ -64,7 +64,64 @@ If you chose a different container name in the wizard, use that name with
 exits. Source edits persist through the mount; build files and `/tmp` logs
 belong to the container. Keep its main shell open between tests.
 
-## Run the complete sequence
+## Run the two-station cycle
+
+Inside the container, after building and sourcing the workspace:
+
+```bash
+set -o pipefail
+ros2 launch cartridge_sim industrial_cycle.launch.py max_cycles:=0 rviz:=true \
+  2>&1 | tee /tmp/cartridge_industrial.log
+```
+
+Continuous operation is the default. After each recharge, the carrier undocks
+and returns to the machine with the charged cartridge. Press Ctrl+C to stop the
+launch. Use `rviz:=false` for a run without RViz.
+
+RViz shows the map and Nav2 path, the pedestal ribs from the
+carrier camera, and the bay and slot detections from both overhead cameras.
+Each preview shows `VISION ON` during detection and keeps the last frame
+marked `VISION OFF` after that phase.
+
+At the charger, the carrier turns toward the ribs before moving forward.
+`Charger reference locked in odometry` marks the handoff from the camera
+to the approach tracked in odometry.
+
+The first consumption timer is 90 simulated seconds from stable insertion in
+the machine. Later timers use the measured return time. Set `consume_seconds`
+or `recharge_seconds` to a positive value to use a fixed interval in simulated
+seconds. The carrier and arm motion scales both default to `1.75` for this launch.
+
+### Reproduce one full cycle
+
+From a fresh launch, run one machine exchange and one charger exchange.
+
+```bash
+set -o pipefail
+ros2 launch cartridge_sim industrial_cycle.launch.py max_cycles:=1 rviz:=true \
+  2>&1 | tee /tmp/cartridge_industrial_trial.log
+```
+
+1. Verify docking at the machine. The arm moves the spent cartridge to the
+   carrier and installs a charged one. Look for `SWAP_COMPLETED`.
+2. Verify docking at the charger. The second arm places the spent cartridge in
+   a free slot and loads the carrier with a charged one. Look for
+   `RECHARGE_COMPLETED`.
+3. `CYCLE_COMPLETED cycle=1` and `TRIAL_COMPLETED cycle=1` mark the end of the
+   bounded run. Use Ctrl+C to close the launch.
+
+Set `max_cycles:=2` to check the automatic return and the next exchange.
+`NAVIGATING cycle=2 machine` marks the return leg. To follow the state from a
+second prepared container shell, run the following command.
+
+```bash
+ros2 topic echo /cycle/state --qos-durability transient_local
+```
+
+A `FAULT` message names the stage that stopped the sequence. Open the saved log
+to find the preceding motion, vision or grasp check.
+
+## Run the single-station trial
 
 Inside the container:
 
@@ -484,15 +541,22 @@ The arm may hold a static target error under load. Placement uses the measured
 cartridge geometry to correct it. After release, `relative drift` increases
 because the TCP moves away from the stationary handle.
 
-Navigation and gripper trajectories use ROS Actions. Arm coordination currently
-uses topics and Trigger services. Manipulation feedback comes from synchronized
-Gazebo poses and TCP transforms; local docking uses the camera.
+The single-station trial uses ROS actions for navigation and gripper
+trajectories, with topics and Trigger services for arm coordination. The
+two-station cycle uses `ExchangeCartridges` actions and Cartesian motion
+services. Manipulation feedback comes from synchronized Gazebo poses and TCP
+transforms. Local docking uses the camera.
 
 ## Files to read
 
 | File under `src/cartridge_sim` | Purpose |
 | --- | --- |
-| `launch/cooperative_pickup_trial.launch.py` | Complete trial. |
+| `launch/industrial_cycle.launch.py` | Two-station simulation, navigation, perception and RViz. |
+| `scripts/industrial_cycle.py` | Carrier routes, docking and the continuous exchange sequence. |
+| `scripts/station_exchange.py` | Pick, transfer and deposit at either station. |
+| `cartridge_cycle/` | Workshop generation, cartridge timers, pose feedback and vision. |
+| `config/industrial_cycle.rviz` | Live map and the three camera overlays. |
+| `launch/cooperative_pickup_trial.launch.py` | Single-station trial. |
 | `scripts/measure_extraction.py` | Stage sequence, geometry checks, release and disengagement. |
 | `src/iiwa_effort_hold.cpp` | KDL paths, stage services and effort control. |
 | `scripts/dock_trial.py`, `visual_dock.py` | Navigation, docking, recovery and carrier readiness. |

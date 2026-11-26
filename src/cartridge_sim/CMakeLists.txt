@@ -2,15 +2,24 @@ cmake_minimum_required(VERSION 3.8)
 project(cartridge_sim)
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(kdl_parser REQUIRED)
 find_package(urdf REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(builtin_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
-rosidl_generate_interfaces(${PROJECT_NAME} "srv/SetPayload.srv" DEPENDENCIES geometry_msgs std_msgs)
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "srv/SetPayload.srv"
+  "srv/MoveCartesian.srv"
+  "srv/CartesianStatus.srv"
+  "action/ExchangeCartridges.action"
+  DEPENDENCIES geometry_msgs builtin_interfaces
+)
+ament_python_install_package(cartridge_cycle)
 ament_export_dependencies(rosidl_default_runtime)
 
 add_executable(iiwa_effort_hold src/iiwa_effort_hold.cpp)
@@ -27,7 +36,7 @@ install(DIRECTORY config launch urdf worlds DESTINATION share/${PROJECT_NAME})
 install(FILES maps/workshop_slam.yaml maps/workshop_slam.pgm
   DESTINATION share/${PROJECT_NAME}/maps)
 install(FILES scripts/docking_timing.py scripts/navigation_wait.py scripts/descent_profile.py DESTINATION lib/${PROJECT_NAME})
-install(PROGRAMS scripts/dock_perception.py scripts/check_dock_pose.py scripts/visual_dock.py scripts/dock_trial.py scripts/measure_extraction.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/industrial_cycle.py scripts/station_exchange.py scripts/dock_perception.py scripts/check_dock_pose.py scripts/visual_dock.py scripts/dock_trial.py scripts/measure_extraction.py DESTINATION lib/${PROJECT_NAME})
 if(BUILD_TESTING)
   enable_testing()
   add_executable(payload_gravity_test test/payload_gravity_test.cpp)

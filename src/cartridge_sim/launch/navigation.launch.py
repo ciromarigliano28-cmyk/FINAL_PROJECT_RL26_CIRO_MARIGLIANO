@@ -42,11 +42,16 @@ def generate_launch_description():
         DeclareLaunchArgument('motion_speed_scale', default_value='1.0',
                               choices=['1.0', '1.25', '1.5', '1.75', '2.0'],
                               description='Robot motion speed multiplier; 1.0 restores baseline'),
+        DeclareLaunchArgument('start_workshop', default_value='true'),
+        DeclareLaunchArgument('map', default_value=PathJoinSubstitution([
+            simulation, 'maps', 'workshop_slam.yaml'])),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(PathJoinSubstitution([
                 simulation, 'launch', 'localization.launch.py',
             ])),
-            launch_arguments={'motion_speed_scale': LaunchConfiguration('motion_speed_scale'), 'command_topic': '/cmd_vel'}.items(),
+            launch_arguments={'command_topic': '/cmd_vel',
+                              'map': LaunchConfiguration('map'),
+                              'start_workshop': LaunchConfiguration('start_workshop')}.items(),
         ),
         OpaqueFunction(function=scaled_navigation),
     ])

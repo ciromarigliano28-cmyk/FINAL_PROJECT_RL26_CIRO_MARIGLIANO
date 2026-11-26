@@ -3,14 +3,19 @@
   <xacro:arg name="command_interface" default="position"/>
   <xacro:arg name="open_gripper" default="false"/>
   <xacro:arg name="use_sim" default="true"/>
+  <xacro:arg name="arm_namespace" default="iiwa"/>
+  <xacro:arg name="arm_prefix" default="iiwa_"/>
+  <xacro:arg name="mount_xyz" default="3.5 0.15 0.70"/>
+  <xacro:arg name="mount_rpy" default="0 0 0"/>
+  <xacro:arg name="controller_config" default="$(find cartridge_sim)/config/iiwa_mount_controllers.yaml"/>
   <xacro:include filename="$(find iiwa_description)/urdf/iiwa.urdf.xacro"/>
   <xacro:include filename="$(find iiwa_description)/ros2_control/iiwa.r2c_hardware.xacro"/>
 
   <!-- Gazebo anchors to the special URDF world link through the fixed root joint.
        Keep spawn at the world origin. The mount offset is applied here once. -->
   <link name="world"/>
-  <xacro:iiwa parent="world" prefix="iiwa_">
-    <origin xyz="3.5 0.15 0.70" rpy="0 0 0"/>
+  <xacro:iiwa parent="world" prefix="$(arg arm_prefix)">
+    <origin xyz="$(arg mount_xyz)" rpy="$(arg mount_rpy)"/>
   </xacro:iiwa>
   <xacro:macro name="gripper_box" params="name xyz size">
     <visual name="${name}">
@@ -25,7 +30,7 @@
   </xacro:macro>
 
   <xacro:macro name="gripper_finger" params="side center direction">
-    <link name="iiwa_${side}_finger">
+    <link name="$(arg arm_prefix)${side}_finger">
       <inertial>
         <mass value="0.01"/>
         <inertia ixx="0.0000042" ixy="0" ixz="0" iyy="0.0000046" iyz="0" izz="0.0000006"/>
@@ -36,9 +41,9 @@
       <xacro:gripper_box name="${side}_hook"
           xyz="0 ${float(direction) * 0.0085} 0.038" size="0.024 0.005 0.008"/>
     </link>
-    <joint name="iiwa_${side}_finger_joint" type="prismatic">
-      <parent link="iiwa_open_gripper"/>
-      <child link="iiwa_${side}_finger"/>
+    <joint name="$(arg arm_prefix)${side}_finger_joint" type="prismatic">
+      <parent link="$(arg arm_prefix)open_gripper"/>
+      <child link="$(arg arm_prefix)${side}_finger"/>
       <origin xyz="0 ${center} 0.065"/>
       <axis xyz="0 ${direction} 0"/>
       <limit lower="-0.016" upper="0.016" effort="10" velocity="0.01"/>
@@ -47,7 +52,7 @@
   </xacro:macro>
 
   <xacro:macro name="gripper_joint_interface" params="side">
-    <joint name="iiwa_${side}_finger_joint">
+    <joint name="$(arg arm_prefix)${side}_finger_joint">
       <command_interface name="effort"/>
       <state_interface name="position"><param name="initial_value">0.0</param></state_interface>
       <state_interface name="velocity"/>
@@ -56,7 +61,7 @@
   </xacro:macro>
 
   <xacro:if value="$(arg open_gripper)">
-    <link name="iiwa_open_gripper">
+    <link name="$(arg arm_prefix)open_gripper">
       <inertial>
         <origin xyz="0 0 0.0316667"/>
         <mass value="0.18"/>
@@ -64,9 +69,9 @@
       </inertial>
       <xacro:gripper_box name="palm" xyz="0 0 0.015" size="0.042 0.072 0.030"/>
     </link>
-    <joint name="iiwa_open_gripper_mount" type="fixed">
-      <parent link="iiwa_tool0"/>
-      <child link="iiwa_open_gripper"/>
+    <joint name="$(arg arm_prefix)open_gripper_mount" type="fixed">
+      <parent link="$(arg arm_prefix)tool0"/>
+      <child link="$(arg arm_prefix)open_gripper"/>
       <origin xyz="0 0 0" rpy="0 0 0"/>
     </joint>
     <xacro:gripper_finger side="upper" center="-0.031" direction="1"/>
@@ -78,17 +83,17 @@
     </ros2_control>
   </xacro:if>
 
-  <xacro:iiwa_r2c_hardware name="WorkshopIiwa" prefix="iiwa_"
+  <xacro:iiwa_r2c_hardware name="WorkshopIiwa" prefix="$(arg arm_prefix)"
       command_interface="$(arg command_interface)" robot_ip="" robot_port=""
       initial_positions_file="$(find cartridge_sim)/config/iiwa_initial_positions.yaml"/>
   <gazebo>
     <plugin filename="ign_ros2_control-system" name="ign_ros2_control::IgnitionROS2ControlPlugin">
       <ros>
-        <namespace>/iiwa</namespace>
+        <namespace>/$(arg arm_namespace)</namespace>
       </ros>
       <!-- Fortress resolves the parameter node relative to the plugin namespace. -->
       <robot_param_node>robot_state_publisher</robot_param_node>
-      <parameters>$(find cartridge_sim)/config/iiwa_mount_controllers.yaml</parameters>
+      <parameters>$(arg controller_config)</parameters>
     </plugin>
   </gazebo>
 </robot>

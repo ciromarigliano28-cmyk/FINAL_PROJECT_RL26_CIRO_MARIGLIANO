@@ -108,6 +108,12 @@ def estimate_upright_pose(points, intrinsics, distortion):
     return result
 
 
+def upright_reprojection_limit(rib_height):
+    # At close range the ribs can expose their 30 mm side faces. The detector
+    # fits their silhouettes, so the bias from the planar model grows in pixels.
+    return float(np.clip(0.03 * rib_height + 0.02 * max(0.0, rib_height - 140.0), 2.0, 8.0))
+
+
 def exchange_goal(rotation, translation, standoff):
     """Return the desired base pose in the current base's forward-left plane."""
     base_from_optical = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]])
@@ -134,6 +140,7 @@ def main():
     from std_msgs.msg import Bool
     from sensor_msgs.msg import CameraInfo, Image
     from tf2_ros import TransformBroadcaster
+    from cartridge_cycle.vision_overlay import VisionOverlay
 
     class DockPerception(Node):
         def __init__(self):
@@ -142,7 +149,8 @@ def main():
             # Distance from the exchange bay center to the plane of the rib faces.
             self.standoff = self.declare_parameter('dock_standoff', 0.66).value
             self.goal = self.create_publisher(PoseStamped, '/carrier/dock/exchange_goal', 1)
-            self.transforms = TransformBroadcaster(self)
+            self.transforms = (TransformBroadcaster(self)
+                               if self.declare_parameter('publish_transfer_frames', True).value else None)
             self.compare = self.declare_parameter('compare_upright', False).value
             if self.compare:
                 self.comparison = self.create_publisher(PoseArray, '/carrier/dock/pose_comparison', 1)
@@ -151,6 +159,7 @@ def main():
             self.image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
             self.camera_subscriptions = []
             self.enabled = False
+            self.overlay = VisionOverlay(self, self.bridge, '/carrier/dock/overlay', 'Carrier docking')
             phase_controlled = self.declare_parameter('phase_controlled', False).value
             if phase_controlled:
                 self.create_subscription(Bool, '/carrier/dock/vision_enabled',
@@ -159,13 +168,13 @@ def main():
                 self.get_logger().info('Dock vision idle during navigation')
             else:
                 self.enable_vision(True)
-            self.overlay = self.create_publisher(Image, '/carrier/dock/overlay', 1)
             self.pose = self.create_publisher(PoseStamped, '/carrier/dock/pedestal_pose', 1)
 
         def enable_vision(self, enabled):
             if enabled == self.enabled:
                 return
             self.enabled = enabled
+            self.overlay.set_active(enabled)
             if enabled:
                 self.camera_subscriptions = [
                     self.create_subscription(CameraInfo, '/carrier/dock_camera/camera_info',
@@ -193,11 +202,14 @@ def main():
                                           throttle_duration_sec=5.0)
                 return
             try:
-                image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8').copy()
+                image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
             except CvBridgeError as error:
                 self.get_logger().warning(str(error), throttle_duration_sec=5.0)
                 return
+            debug = self.overlay.wants_frame(msg.header)
+            preview = image.copy() if debug else None
             status = 'Waiting for camera calibration'
+            accepted = False
             info = self.info
             if (info is not None and info.k[0] > 0 and info.k[4] > 0
                     and info.header.frame_id == msg.header.frame_id
@@ -206,29 +218,26 @@ def main():
                 points = detect_ribs(image)
                 if points is not None:
                     status = 'Pose rejected'
-                    for rib in np.split(points.astype(np.int32), 2):
-                        cv2.polylines(image, [rib], True, (0, 255, 0), 1)
+                    if debug:
+                        for rib in np.split(points.astype(np.int32), 2):
+                            cv2.polylines(preview, [rib], True, (0, 255, 0), 2)
                     intrinsics = np.asarray(info.k).reshape(3, 3)
                     distortion = np.asarray(info.d)
                     solution = estimate_pose(points, intrinsics, distortion)
                     pose = None
                     if solution is not None:
-                        rms, rotation, translation, pixels = solution
-                        for pixel in pixels.round().astype(int):
-                            cv2.circle(image, tuple(pixel), 2, (0, 0, 255), -1)
+                        rms, rotation, translation, _ = solution
                         status = f'IPPE RMS: {rms:.2f} px'
                         if rms <= 2.0:
                             pose = self.make_pose(msg.header, rotation, translation)
                             self.pose.publish(pose)
-                    if self.compare or self.goal.get_subscription_count():
+                    if self.compare or debug or self.goal.get_subscription_count():
                         rms, rotation, translation = estimate_upright_pose(
                             points, intrinsics, distortion)
-                        # Use the apparent tall-rib height to scale the pixel gate
-                        # near the pedestal, where contour bias covers more pixels.
-                        rib_height = float(np.ptp(points[4:, 1]))
-                        limit = float(np.clip(0.03 * rib_height, 2.0, 6.0))
+                        limit = upright_reprojection_limit(float(np.ptp(points[4:, 1])))
                         status += f' | Upright: {rms:.2f}/{limit:.2f} px'
                         if rms <= limit:
+                            accepted = True
                             upright = self.make_pose(msg.header, rotation, translation)
                             self.publish_exchange_goal(upright, rotation, translation)
                             if self.compare and pose is not None:
@@ -236,6 +245,11 @@ def main():
                                 self.comparison.publish(pair)
                         else:
                             status += ' (upright rejected)'
+                        if debug and np.isfinite(rms):
+                            projected, _ = cv2.projectPoints(
+                                OBJECT_POINTS, rotation, translation, intrinsics, distortion)
+                            for u, v in projected.reshape(-1, 2).round().astype(int):
+                                cv2.circle(preview, (int(u), int(v)), 3, (30, 185, 255), -1, cv2.LINE_AA)
             if self.goal.get_subscription_count() and (
                     'Upright:' not in status or status.endswith('(upright rejected)')):
                 if status != 'Pedestal not detected':
@@ -244,13 +258,8 @@ def main():
             if missing and self.pedestal_missing is not True:
                 self.get_logger().info('Pedestal not detected')
             self.pedestal_missing = missing
-            if not self.overlay.get_subscription_count():
-                return
-            cv2.putText(image, status, (12, 24), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55, (255, 255, 255), 1, cv2.LINE_AA)
-            overlay = self.bridge.cv2_to_imgmsg(image, encoding='bgr8')
-            overlay.header = msg.header
-            self.overlay.publish(overlay)
+            if debug:
+                self.overlay.show(preview, msg.header, status, accepted)
 
         def publish_transfer_frames(self, stamp, x, y, yaw):
             arm_x, arm_y, arm_yaw = carrier_in_arm_frame(x, y, yaw, self.standoff)
@@ -288,7 +297,8 @@ def main():
             goal.pose.orientation.z = float(np.sin(yaw / 2))
             goal.pose.orientation.w = float(np.cos(yaw / 2))
             self.goal.publish(goal)
-            self.publish_transfer_frames(goal.header.stamp, x, y, yaw)
+            if self.transforms:
+                self.publish_transfer_frames(goal.header.stamp, x, y, yaw)
             if self.compare:
                 self.get_logger().info(
                     f'Exchange goal | forward: {x:+.3f} m | left: {y:+.3f} m | '

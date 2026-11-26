@@ -1,0 +1,63 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Enabled: true
+  Global Options:
+    Fixed Frame: map
+  Displays:
+    - Class: rviz_default_plugins/Map
+      Name: Workshop map
+      Enabled: true
+      Topic:
+        Value: /map
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/LaserScan
+      Name: Carrier scan
+      Enabled: true
+      Topic:
+        Value: /carrier/scan
+        Reliability Policy: Best Effort
+    - Class: rviz_default_plugins/Path
+      Name: Nav2 path
+      Enabled: true
+      Topic:
+        Value: /plan
+    - Class: rviz_default_plugins/Image
+      Name: Carrier docking
+      Enabled: true
+      Topic:
+        Value: /carrier/dock/overlay
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/Image
+      Name: KUKA 1 machine
+      Enabled: true
+      Topic:
+        Value: /kuka_1/overhead/overlay
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/Image
+      Name: KUKA 2 charger
+      Enabled: true
+      Topic:
+        Value: /kuka_2/overhead/overlay
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Scale: 55
+      X: 0
+      Y: 0
+Window Geometry:
+  Width: 1280
+  Height: 850
+  Hide Left Dock: false
+  Hide Right Dock: false
+  QMainWindow State: 000000ff00000000fd0000000200000000000000fa000001e3fc0200000001fb000000100044006900730070006c0061007900730100000024000001e30000001700ffffff000000030000050000000145fc0100000003fb0000001e004300610072007200690065007200200064006f0063006b0069006e00670100000000000001a70000003e00fffffffb0000001c004b0055004b0041002000310020006d0061006300680069006e006501000001ad000001a60000003e00fffffffb0000001c004b0055004b004100200032002000630068006100720067006500720100000359000001a70000003e00ffffff00000400000001e300000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000

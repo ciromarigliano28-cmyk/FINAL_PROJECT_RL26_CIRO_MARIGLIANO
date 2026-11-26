@@ -1,0 +1,4 @@
+---
+bool settled
+# Timestamp of the joint measurement used to confirm settling.
+builtin_interfaces/Time stamp

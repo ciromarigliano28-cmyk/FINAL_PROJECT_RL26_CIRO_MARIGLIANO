@@ -9,6 +9,8 @@
 #include <kdl/chaindynparam.hpp>
 #include <kdl/chainjnttojacsolver.hpp>
 #include "cartridge_sim/payload_gravity.hpp"
+#include "cartridge_sim/srv/cartesian_status.hpp"
+#include "cartridge_sim/srv/move_cartesian.hpp"
 #include "cartridge_sim/srv/set_payload.hpp"
 #include <kdl/chainfksolverpos_recursive.hpp>
 #include <kdl/chainiksolverpos_lma.hpp>
@@ -53,16 +55,22 @@ public:
     if (machine_pregrasp_demo_ && cartesian_demo_) {
       throw std::runtime_error("Select only one iiwa motion demo");
     }
+    const std::string prefix = declare_parameter<std::string>("arm_prefix", "iiwa_");
+    base_frame_ = prefix + "link_0";
+    cycle_mode_ = declare_parameter<bool>("cycle_mode", false);
+    if (cycle_mode_ && (machine_pregrasp_demo_ || cartesian_demo_)) {
+      throw std::runtime_error("Cycle mode is incompatible with the standalone demos");
+    }
     KDL::Tree tree;
     const auto urdf = declare_parameter<std::string>("robot_description", "");
     //kdl_parser ricava la tree, il percorso, la catena cinematica da iiwa_link0 a tool0
     if (!kdl_parser::treeFromString(urdf, tree)) {
       throw std::runtime_error("Cannot parse the iiwa robot description");
     }
-    const auto gripper = tree.getSegment("iiwa_open_gripper");
+    const auto gripper = tree.getSegment(prefix + "open_gripper");
     const bool has_gripper = gripper != tree.getSegments().end();
-    const auto tip = has_gripper ? "iiwa_open_gripper" : "iiwa_tool0";
-    if (!tree.getChain("iiwa_link_0", tip, chain_) ||
+    const auto tip = prefix + (has_gripper ? "open_gripper" : "tool0");
+    if (!tree.getChain(base_frame_, tip, chain_) ||
       chain_.getNrOfJoints() != joint_count)
     {
       throw std::runtime_error("Cannot construct the seven-joint iiwa chain");
@@ -71,7 +79,8 @@ public:
     // These joints are controlled independently of the seven-joint arm.
     if (has_gripper) {
       KDL::RigidBodyInertia accessories = KDL::RigidBodyInertia::Zero();
-      for (const auto name : {"iiwa_upper_finger", "iiwa_lower_finger"}) {
+      for (const auto suffix : {"upper_finger", "lower_finger"}) {
+        const auto name = prefix + suffix;
         const auto accessory = tree.getSegment(name);
         if (accessory == tree.getSegments().end()) {
           throw std::runtime_error(std::string("Missing gripper link: ") + name);
@@ -90,7 +99,7 @@ public:
     for (const auto & segment : chain_.segments) {
       const auto & joint = segment.getJoint();
       if (joint.getType() != KDL::Joint::Fixed) {
-        if (joint.getName() != "iiwa_joint_a" + std::to_string(index + 1)) {
+        if (joint.getName() != prefix + "joint_a" + std::to_string(index + 1)) {
           throw std::runtime_error("KDL joint order differs from the effort controller");
         }
         names_[index] = joint.getName();
@@ -117,6 +126,8 @@ public:
           get_clock()->get_clock_type())).seconds();
         const double joint_age = joint_stamp_ ? (now() - *joint_stamp_).seconds() : -1.0;
         const bool empty = request->state == "empty";
+        const bool settled = cycle_mode_ ? transfer_requested_ && cycle_motion_settled() :
+          max_joint_speed_ <= 0.03;
         if ((!empty && request->state != "spent" && request->state != "new") ||
           !std::isfinite(request->mass) || request->mass < 0.0 || request->mass > 1.0 ||
           (empty ? request->mass != 0.0 : request->mass <= 0.0) ||
@@ -124,7 +135,7 @@ public:
           !std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
           KDL::Vector(center.x, center.y, center.z).Norm() > 0.5 ||
           age < 0.0 || age > 0.35 || joint_age < 0.0 || joint_age > 0.35 ||
-          max_joint_speed_ > 0.03 ||
+          !settled ||
           (!empty && (payload_state_ != "empty" || payload_mass_ > 1e-9)))
         {
           response->message = "Payload rejected: require fresh settled arm, tip-frame COM, "
@@ -136,6 +147,10 @@ public:
         }
         payload_state_ = request->state;
         payload_target_mass_ = request->mass;
+        if (cycle_mode_) {
+          stable_since_.reset();
+          transfer_reported_ = false;
+        }
         response->success = true;
         response->message = "Gravity-only payload " + payload_state_ + ": " +
           std::to_string(payload_target_mass_) + " kg; load ramp up to 0.5 sim s";
@@ -146,6 +161,19 @@ public:
     dynamics_ = std::make_unique<KDL::ChainDynParam>(chain_, KDL::Vector(0, 0, -9.81));
     command_ = create_publisher<std_msgs::msg::Float64MultiArray>(
       "effort_controller/commands", 1);
+    if (cycle_mode_) {
+      configure_cycle_motion();
+    } else {
+      configure_trial_motion(has_gripper);
+    }
+    state_ = create_subscription<sensor_msgs::msg::JointState>(
+      "joint_state_broadcaster/joint_states", rclcpp::SensorDataQoS().keep_last(1),
+      [this](sensor_msgs::msg::JointState::ConstSharedPtr state) { update(*state); });
+  }
+
+private:
+  void configure_trial_motion(bool has_gripper)
+  {
     if (machine_approach_demo_ && has_gripper) {
       approach_status_service_ = create_service<std_srvs::srv::Trigger>(
         "machine_approach_status",
@@ -194,7 +222,7 @@ public:
       [this](const std_srvs::srv::Trigger::Request::SharedPtr,
       std_srvs::srv::Trigger::Response::SharedPtr response) {
         if (!extraction_reported_ || extraction_distance_mm_ != machine_approach_mm ||
-          transfer_requested_ || !ready_pose_ || ready_pose_->header.frame_id != "iiwa_link_0")
+          transfer_requested_ || !ready_pose_ || ready_pose_->header.frame_id != base_frame_)
         {
           response->message = "Place requires a settled pickup and a confirmed carrier pose";
           return;
@@ -256,7 +284,7 @@ public:
         const double yaw = std::atan2(std::sin(angle), std::cos(angle));
         const double age = (now() - rclcpp::Time(correction->header.stamp,
           get_clock()->get_clock_type())).seconds();
-        if (correction->header.frame_id != "iiwa_link_0" || age < 0.0 || age > 0.35 ||
+        if (correction->header.frame_id != base_frame_ || age < 0.0 || age > 0.35 ||
           !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
           !std::isfinite(norm) || std::abs(q.x) > 1e-6 || std::abs(q.y) > 1e-6 ||
           (norm >= 1e-12 && std::abs(norm - 1.0) > 0.001) ||
@@ -299,7 +327,7 @@ public:
         const auto & p = correction->pose.position;
         const double age = (now() - rclcpp::Time(correction->header.stamp,
           get_clock()->get_clock_type())).seconds();
-        if (correction->header.frame_id != "iiwa_link_0" || age < 0.0 || age > 0.35 ||
+        if (correction->header.frame_id != base_frame_ || age < 0.0 || age > 0.35 ||
           !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
           std::hypot(p.x, p.y) > 0.00801 || std::abs(p.z) > 1e-6)
         {
@@ -337,7 +365,7 @@ public:
           response->message = "Descent requires a stable placement pose";
           return;
         }
-        if (!ready_pose_ || ready_pose_->header.frame_id != "iiwa_link_0") {
+        if (!ready_pose_ || ready_pose_->header.frame_id != base_frame_) {
           response->message = "Descent requires a confirmed carrier pose";
           return;
         }
@@ -356,7 +384,7 @@ public:
         const auto & step = correction->pose.position;
         const double step_age = (now() - rclcpp::Time(correction->header.stamp,
           get_clock()->get_clock_type())).seconds();
-        if (correction->header.frame_id != "iiwa_link_0" || step_age < 0.0 || step_age > 0.35 ||
+        if (correction->header.frame_id != base_frame_ || step_age < 0.0 || step_age > 0.35 ||
           !std::isfinite(step.z) || step.z >= 0.0 || step.z < -0.00501 ||
           !std::isfinite(step.x) || !std::isfinite(step.y) ||
           std::hypot(step.x, step.y) > 1e-6)
@@ -421,12 +449,220 @@ public:
         response->message = "Continuous descent started: max 15 mm/s, lateral servo max 4 mm/s";
         RCLCPP_INFO(get_logger(), "%s", response->message.c_str());
       });
-    state_ = create_subscription<sensor_msgs::msg::JointState>(
-      "joint_state_broadcaster/joint_states", rclcpp::SensorDataQoS().keep_last(1),
-      [this](sensor_msgs::msg::JointState::ConstSharedPtr state) { update(*state); });
   }
 
-private:
+  using CycleMove = cartridge_sim::srv::MoveCartesian;
+  using CartesianStatus = cartridge_sim::srv::CartesianStatus;
+
+  bool joint_state_fresh() const
+  {
+    const double age = joint_stamp_ ? (now() - *joint_stamp_).seconds() : -1.0;
+    return age >= 0.0 && age <= 0.35;
+  }
+
+  bool cycle_motion_settled() const
+  {
+    return !cycle_fault_ && joint_state_fresh() && (!transfer_requested_ || transfer_reported_);
+  }
+
+  void configure_cycle_motion()
+  {
+    move_service_ = create_service<CycleMove>("move_cartesian",
+      [this](const CycleMove::Request::SharedPtr request, CycleMove::Response::SharedPtr response) {
+        if (cycle_fault_) {
+          response->message = "Cartesian fault latched";
+          return;
+        }
+        if (!cycle_motion_settled()) {
+          response->retryable = true;
+          response->message = joint_state_fresh() ?
+            "Previous Cartesian move is settling" : "Waiting for fresh joint feedback";
+          return;
+        }
+        if (!std::isfinite(request->duration) || request->duration < 0.4 || request->duration > 40.0) {
+          response->message = "Invalid Cartesian reference duration";
+          return;
+        }
+        if (request->mode == CycleMove::Request::LINEAR || request->mode == CycleMove::Request::ARC ||
+          request->mode == CycleMove::Request::DESCEND)
+        {
+          const double age = (now() - rclcpp::Time(request->tcp.header.stamp,
+            get_clock()->get_clock_type())).seconds();
+          if (age < 0.0 || age > 0.50) {
+            response->retryable = true;
+            response->message = "Cartesian target timestamp expired";
+            return;
+          }
+        }
+        double minimum_duration = 0.30;
+        response->accepted = plan_cycle_motion(*request, response->message, minimum_duration);
+        if (!response->accepted) {
+          return;
+        }
+        transfer_requested_ = true;
+        // Loaded motion is checked against the measured object and support by
+        // the station. Settling with static error under weight is allowed.
+        place_planned_ = request->carrying;
+        const bool smooth = request->mode == CycleMove::Request::DESCEND ||
+          (request->mode == CycleMove::Request::ARC && request->carrying);
+        const double joint_limited_duration = placement_duration(request->duration,
+          smooth ? smooth_peak_rate : 1.5);
+        begin_placement_motion(response->message,
+          std::max(minimum_duration, joint_limited_duration), smooth);
+      });
+    cycle_status_service_ = create_service<CartesianStatus>("cartesian_status",
+      [this](const CartesianStatus::Request::SharedPtr,
+      CartesianStatus::Response::SharedPtr response) {
+        response->settled = cycle_motion_settled();
+        if (response->settled) {
+          response->stamp = *joint_stamp_;
+        }
+      });
+    halt_service_ = create_service<std_srvs::srv::Trigger>("halt_cartesian",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+      std_srvs::srv::Trigger::Response::SharedPtr response) {
+        cycle_fault_ = true;
+        if (joint_stamp_) {
+          transfer_waypoints_.fill(position_);
+          transfer_requested_ = true;
+          begin_placement_motion("Fault hold at measured joints", 0.30);
+        }
+        response->success = true;
+        response->message = "Cartesian motion stopped. Restart the trial to clear the fault.";
+      });
+  }
+
+  bool plan_cycle_motion(
+    const CycleMove::Request & request, std::string & detail, double & minimum_duration)
+  {
+    auto planned = transfer_waypoints_;
+    planned[0] = !transfer_requested_ || request.measured_start ? position_ :
+      transfer_waypoints_.back();
+    if (request.mode == CycleMove::Request::HOME || request.mode == CycleMove::Request::READY) {
+      if (request.carrying) {
+        detail = "Home transitions require an empty gripper";
+        return false;
+      }
+      for (std::size_t k = 1; k <= transfer_steps; ++k) {
+        planned[k].resize(joint_count);
+        const double u = double(k) / transfer_steps;
+        for (std::size_t j = 0; j < joint_count; ++j) {
+          const double goal = request.mode == CycleMove::Request::HOME ? 0.0 : machine_pregrasp_joints[j];
+          planned[k](j) = planned[0](j) + u * (goal - planned[0](j));
+        }
+      }
+      transfer_waypoints_ = std::move(planned);
+      detail = request.mode == CycleMove::Request::HOME ? "Home" : "Overhead travel posture";
+      return true;
+    }
+
+    const bool arc = request.mode == CycleMove::Request::ARC;
+    const bool descent = request.mode == CycleMove::Request::DESCEND;
+    if (request.mode != CycleMove::Request::LINEAR && !arc && !descent) {
+      detail = "Unknown Cartesian path type";
+      return false;
+    }
+    const auto & p = request.tcp.pose.position;
+    const auto & q = request.tcp.pose.orientation;
+    const double quaternion_norm = std::hypot(std::hypot(q.x, q.y), std::hypot(q.z, q.w));
+    if (request.tcp.header.frame_id != base_frame_ || !std::isfinite(p.x) ||
+      !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(quaternion_norm) ||
+      std::abs(quaternion_norm - 1.0) > 0.001 ||
+      std::hypot(p.x, p.y) > 0.87 || p.z < 0.018 || p.z > 0.49)
+    {
+      detail = "TCP target outside the calibrated workstation envelope";
+      return false;
+    }
+    const KDL::Vector offset(0., 0., 0.080);
+    KDL::Frame start;
+    if (fk_->JntToCart(planned[0], start) < 0) {
+      detail = "Cannot compute the starting TCP";
+      return false;
+    }
+    start.p = start * offset;
+    const KDL::Frame goal(KDL::Rotation::Quaternion(q.x, q.y, q.z, q.w),
+      KDL::Vector(p.x, p.y, p.z));
+    const auto rot = KDL::diff(start.M, goal.M);
+    const double angle = rot.Norm();
+    const double start_theta = std::atan2(start.p.y(), start.p.x());
+    const double sweep = std::remainder(std::atan2(p.y, p.x) - start_theta, 2.0 * std::acos(-1.0));
+    const double start_radius = std::hypot(start.p.x(), start.p.y());
+    const double end_radius = std::hypot(p.x, p.y);
+    if (arc &&
+      (std::min(start.p.z(), p.z) < 0.37 || std::min(start_radius, end_radius) < 0.58))
+    {
+      detail = "Travel arc requires raised endpoints outside the pedestal";
+      return false;
+    }
+    if (descent) {
+      const auto delta = goal.p - start.p;
+      if (!request.carrying || request.measured_start || delta.z() >= 0.0 ||
+        std::hypot(delta.x(), delta.y()) > 0.001 || angle > 0.010)
+      {
+        detail = "Smooth descent requires a vertical drop from the loaded reference";
+        return false;
+      }
+      const double drop = -delta.z();
+      minimum_duration = std::max({minimum_duration, smooth_peak_rate * drop / 0.075,
+        std::sqrt(smooth_peak_acceleration * drop / 0.09)});
+    } else if (arc && request.carrying) {
+      // Bound dP/du and d2P/du2 for the radial interpolation and angular sweep.
+      // The quintic profile leaves zero acceleration at lift-off and arrival.
+      const double radius = std::max(start_radius, end_radius);
+      const double radial = end_radius - start_radius;
+      const double path_rate = std::hypot(std::hypot(radial, radius * sweep), goal.p.z() - start.p.z());
+      const double curvature = std::hypot(radius * sweep * sweep, 2.0 * radial * sweep);
+      minimum_duration = std::max({minimum_duration, smooth_peak_rate * path_rate / 0.26,
+        smooth_peak_rate * angle / 0.42, std::sqrt(smooth_peak_acceleration * angle / 0.40),
+        std::sqrt((smooth_peak_acceleration * path_rate +
+        smooth_peak_rate * smooth_peak_rate * curvature) / 0.20)});
+    }
+
+    KDL::ChainIkSolverPos_LMA ik(chain_);
+    for (std::size_t k = 1; k <= transfer_steps; ++k) {
+      const double u = double(k) / transfer_steps;
+      const auto orientation = angle > 1e-8 ?
+        KDL::Rotation::Rot2(rot / angle, angle * u) * start.M : start.M;
+      auto tcp = start.p + (goal.p - start.p) * u;
+      if (arc) {
+        const double radius = start_radius + (end_radius - start_radius) * u;
+        tcp.x(radius * std::cos(start_theta + sweep * u));
+        tcp.y(radius * std::sin(start_theta + sweep * u));
+      }
+      const KDL::Frame flange(orientation, tcp - orientation * offset);
+      KDL::Frame actual;
+      auto & solution = planned[k];
+      solution.resize(joint_count);
+      const auto & previous = planned[k-1];
+      if (ik.CartToJnt(previous, flange, solution) < 0 || fk_->JntToCart(solution, actual) < 0) {
+        detail = "Cycle IK failed at sample " + std::to_string(k);
+        return false;
+      }
+      const auto error = KDL::diff(actual, flange);
+      if (error.vel.Norm() > 0.0007 || error.rot.Norm() > 0.008) {
+        detail = "Cycle IK residual out of bounds";
+        return false;
+      }
+      for (std::size_t j = 0; j < joint_count; ++j) {
+        const double value = solution(j);
+        if (!std::isfinite(value) || value < lower_[j] || value > upper_[j] ||
+          std::abs(value - previous(j)) > 0.04)
+        {
+          detail = "Cycle joint limit or discontinuity at sample " + std::to_string(k) +
+            " on " + names_[j];
+          return false;
+        }
+      }
+    }
+    transfer_waypoints_ = std::move(planned);
+    if (arc) {
+      detail = "Cartesian travel arc";
+    } else {
+      detail = descent ? "Smooth Cartesian descent" : "Cartesian line";
+    }
+    return true;
+  }
+
   bool continuous_command_valid() const
   {
     if (!descent_velocity_ || !ready_pose_ || !joint_stamp_) { return false; }
@@ -436,8 +672,8 @@ private:
       };
     const auto & v = descent_velocity_->twist;
     const double joint_age = (now() - *joint_stamp_).seconds();
-    return descent_velocity_->header.frame_id == "iiwa_link_0" &&
-      ready_pose_->header.frame_id == "iiwa_link_0" &&
+    return descent_velocity_->header.frame_id == base_frame_ &&
+      ready_pose_->header.frame_id == base_frame_ &&
       fresh(descent_velocity_->header.stamp) && fresh(ready_pose_->header.stamp) &&
       joint_age >= 0.0 && joint_age <= 0.25 &&
       std::isfinite(v.linear.x) && std::isfinite(v.linear.y) && std::isfinite(v.linear.z) &&
@@ -684,20 +920,19 @@ private:
     return true;
   }
 
-  double placement_duration(double nominal) const
+  double placement_duration(double nominal, double peak_rate = 1.5) const
   {
     double duration = nominal / (placement_speed_scale_ * motion_speed_scale_);
-    // Cubic time scaling has peak index rate 1.5 * steps / duration.
     for (std::size_t k = 1; k <= transfer_steps; ++k) {
       for (std::size_t j = 0; j < joint_count; ++j) {
         const double increment = std::abs(transfer_waypoints_[k](j) - transfer_waypoints_[k - 1](j));
-        duration = std::max(duration, 1.5 * transfer_steps * increment / velocity_limit_[j]);
+        duration = std::max(duration, peak_rate * transfer_steps * increment / velocity_limit_[j]);
       }
     }
     return duration;
   }
 
-  void begin_placement_motion(const std::string & label, double duration)
+  void begin_placement_motion(const std::string & label, double duration, bool smooth = false)
   {
     KDL::Frame measured;
     if (fk_->JntToCart(position_, measured) >= 0) {
@@ -707,6 +942,7 @@ private:
     }
     motion_label_ = label;
     motion_duration_ = duration;
+    motion_smooth_ = smooth;
     transfer_reported_ = false;
     transfer_start_.reset();
     stable_since_.reset();
@@ -787,6 +1023,7 @@ private:
       continuous_stop_reason_ = "Simulation clock reset";
       payload_mass_ = payload_target_mass_ = 0.0;
       payload_state_ = "empty";
+      cycle_fault_ = cycle_mode_;
     }
     // At most 2 kg/s: any allowed payload takes at most 0.5 simulated seconds.
     payload_mass_ += std::clamp(payload_target_mass_ - payload_mass_,
@@ -809,6 +1046,7 @@ private:
 
       last_placement_stamp_.reset();
       motion_duration_ = 18.0;
+      motion_smooth_ = false;
       motion_label_ = "Transfer arc";
       transfer_reported_ = false;
       transfer_start_.reset();
@@ -890,8 +1128,15 @@ private:
       const double duration = motion_duration_;
       const double elapsed_transfer = (stamp - *transfer_start_).seconds();
       const double progress = std::clamp(elapsed_transfer / duration, 0.0, 1.0);
-      transfer_index = transfer_steps * progress * progress * (3.0 - 2.0 * progress);
-      transfer_rate = transfer_steps * 6.0 * progress * (1.0 - progress) / duration;
+      const double remaining = 1.0 - progress;
+      if (motion_smooth_) {
+        transfer_index = transfer_steps * progress * progress * progress *
+          (10.0 + progress * (-15.0 + 6.0 * progress));
+        transfer_rate = transfer_steps * 30.0 * progress * progress * remaining * remaining / duration;
+      } else {
+        transfer_index = transfer_steps * progress * progress * (3.0 - 2.0 * progress);
+        transfer_rate = transfer_steps * 6.0 * progress * remaining / duration;
+      }
       KDL::Frame actual;
       KDL::Frame target;
       if (fk_->JntToCart(position_, actual) >= 0 &&
@@ -911,7 +1156,10 @@ private:
           tcp.z() - motion_start_tcp_->p.z() >= 0.070 &&
           std::hypot(tcp.x() - motion_start_tcp_->p.x(), tcp.y() - motion_start_tcp_->p.y()) <= 0.010 &&
           KDL::diff(motion_start_tcp_->M, actual.M).Norm() <= 0.03);
-        if (!continuous_active_ && elapsed_transfer >= duration && endpoint_ok && withdrawn && fresh_sequence)
+        const bool payload_settled = !cycle_mode_ ||
+          std::abs(payload_target_mass_ - payload_mass_) <= 1e-9;
+        if (!continuous_active_ && elapsed_transfer >= duration && endpoint_ok && withdrawn &&
+          fresh_sequence && payload_settled)
         {
           // Use a sustained pose window. Differentiating successive FK
           // samples amplified Gazebo joint jitter at small sampling periods.
@@ -943,11 +1191,12 @@ private:
       }
     }
     const auto transfer_k = std::min(static_cast<std::size_t>(transfer_index), transfer_steps - 1);
-    const double active_kp = extraction_requested_ ? extraction_kp_ : kp;
-    const double active_kd = extraction_requested_ ? 2.0 * std::sqrt(active_kp) : kd;
+    const bool handling_load = extraction_requested_ || (cycle_mode_ && place_planned_);
+    const double active_kp = handling_load ? extraction_kp_ : kp;
+    const double active_kd = handling_load ? 2.0 * std::sqrt(active_kp) : kd;
     std::array<double, joint_count> acceleration{};
     for (std::size_t i = 0; i < joint_count; ++i) {
-      double offset = i == 1 ? 0.15 : 0.0;
+      double offset = !cycle_mode_ && i == 1 ? 0.15 : 0.0;
       if (cartesian_demo_ && i == 3) {
         offset = 0.45;
       }
@@ -1074,6 +1323,12 @@ private:
   // In-limit IK solution for the nominal machine pregrasp, ordered A1-A7.
   static constexpr std::array<double, joint_count> machine_pregrasp_joints{
     -1.36464, -0.976268, -0.762561, 0.572605, 0.616872, -1.71714, 1.38891};
+  bool cycle_mode_{false};
+  bool cycle_fault_{false};
+  std::string base_frame_{"iiwa_link_0"};
+  rclcpp::Service<cartridge_sim::srv::MoveCartesian>::SharedPtr move_service_;
+  rclcpp::Service<CartesianStatus>::SharedPtr cycle_status_service_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr halt_service_;
   bool machine_approach_demo_{false};
   bool machine_pregrasp_demo_{false};
   bool cartesian_demo_{false};
@@ -1086,6 +1341,8 @@ private:
   double extraction_kp_{18.0};
   bool extraction_requested_{false};
   static constexpr std::size_t transfer_steps = 240;
+  static constexpr double smooth_peak_rate = 1.875;
+  static constexpr double smooth_peak_acceleration = 5.774;
   std::array<KDL::JntArray, transfer_steps + 1> transfer_waypoints_;
   bool transfer_requested_{false};
   bool place_planned_{false};
@@ -1102,6 +1359,7 @@ private:
   std::optional<rclcpp::Time> last_placement_stamp_;
   std::optional<rclcpp::Time> stable_since_;
   double motion_duration_{18.0};
+  bool motion_smooth_{false};
   double motion_speed_scale_{1.0};
   double placement_speed_scale_{1.0};
   std::string motion_label_{"Transfer arc"};
