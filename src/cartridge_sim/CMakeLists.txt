@@ -32,7 +32,7 @@ add_executable(check_iiwa_pregrasp src/check_iiwa_pregrasp.cpp)
 ament_target_dependencies(check_iiwa_pregrasp kdl_parser urdf)
 install(TARGETS iiwa_effort_hold check_iiwa_pregrasp DESTINATION lib/${PROJECT_NAME})
 
-install(DIRECTORY config launch urdf worlds DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY assets config launch urdf worlds DESTINATION share/${PROJECT_NAME})
 install(FILES maps/workshop_slam.yaml maps/workshop_slam.pgm
   DESTINATION share/${PROJECT_NAME}/maps)
 install(FILES scripts/docking_timing.py scripts/navigation_wait.py scripts/descent_profile.py DESTINATION lib/${PROJECT_NAME})

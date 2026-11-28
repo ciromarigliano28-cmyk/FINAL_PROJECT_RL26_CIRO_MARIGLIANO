@@ -78,6 +78,11 @@ Continuous operation is the default. After each recharge, the carrier undocks
 and returns to the machine with the charged cartridge. Press Ctrl+C to stop the
 launch. Use `rviz:=false` for a run without RViz.
 
+Gazebo shows a battery exchange workcell with two marked stations and a pack
+diagnostics bench on the central island. The battery fronts show charge state
+in cyan or orange. The station cameras locate the magenta guides on the carrier
+and at each fixture.
+
 RViz shows the map and Nav2 path, the pedestal ribs from the
 carrier camera, and the bay and slot detections from both overhead cameras.
 Each preview shows `VISION ON` during detection and keeps the last frame

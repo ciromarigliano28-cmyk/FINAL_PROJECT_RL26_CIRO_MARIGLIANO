@@ -15,6 +15,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+from cartridge_cycle.appearance import style_workshop
 from cartridge_cycle.layout import CARTRIDGE_MODELS, DOCK_STANDOFF, STATIONS
 from cartridge_cycle.layout import make_world, numbers, write_collision_map
 
@@ -36,6 +37,7 @@ def setup(context):
         directory.cleanup()
 
     tree = make_world(share / 'worlds/workshop.sdf')
+    style_workshop(tree.find('world'), share / 'assets' / 'industrial')
     inertial = tree.find("world/model[@name='spent_filter']/link/inertial")
     payload = {
         'cartridge_mass': float(inertial.findtext('mass')),
