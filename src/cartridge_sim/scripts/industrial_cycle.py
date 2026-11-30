@@ -131,12 +131,13 @@ class IndustrialCycle(VisualDock):
     async def ready(self):
         await self.wait.until(
             lambda: self.wait.now > 0 and self.initialpose.get_subscription_count()
-            and self.buffer.can_transform('odom', 'base_link', Time()),
+            and self.buffer.can_transform('odom', 'base_link', Time())
+            and self.buffer.can_transform('map', 'world', Time()),
             'Sim clock, carrier odometry TF and AMCL pose input', sim=120, wall=180)
         # Nav2 costmaps need map -> base_link to activate. Seed AMCL first.
         initial = PoseWithCovarianceStamped()
         initial.header.frame_id = 'map'
-        x, y, yaw = CARRIER_START
+        x, y, yaw = self.world_pose_in_map(CARRIER_START)
         initial.pose.pose.position.x, initial.pose.pose.position.y = x, y
         initial.pose.pose.orientation.z = math.sin(yaw/2)
         initial.pose.pose.orientation.w = math.cos(yaw/2)
@@ -222,12 +223,16 @@ class IndustrialCycle(VisualDock):
             raise RuntimeError(f'{label} failed (action status {result.status}) {detail}')
         return result.result
 
+    def world_pose_in_map(self, pose):
+        transform = self.buffer.lookup_transform('map', 'world', Time()).transform
+        return dock_goal_in_odom(pose, transform)
+
     async def navigate(self, station):
         self.event('NAVIGATING', station.name)
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
         goal.pose.header.stamp = self.get_clock().now().to_msg()
-        x, y, heading = station.approach
+        x, y, heading = self.world_pose_in_map(station.approach)
         goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
         goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = math.sin(heading/2), math.cos(heading/2)
         self.mode = 'navigation'
@@ -321,13 +326,13 @@ class IndustrialCycle(VisualDock):
     async def locate_charger(self, station):
         # The station heading defines the docking axis. The camera measures the
         # rib centre along that axis independently of noisy visual yaw estimates.
-        def map_to_odom():
+        def world_to_odom():
             try:
-                return self.buffer.lookup_transform('odom', 'map', Time()).transform
+                return self.buffer.lookup_transform('odom', 'world', Time()).transform
             except TransformException:
                 return None
 
-        transform = await self.wait.until(map_to_odom, 'Charger heading in odometry',
+        transform = await self.wait.until(world_to_odom, 'Charger heading in odometry',
                                           sim=3, wall=25, guard=self.interlock)
         x, y, heading = dock_goal_in_odom(station.carrier_dock, transform)
         dx, dy = rotate_xy(self.standoff - DOCK_FINAL_ADVANCE, 0.0, heading)

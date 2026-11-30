@@ -1,0 +1,11 @@
+image: industrial_slam.pgm
+mode: trinary
+resolution: 0.05
+origin: [-6.98, -7.05, 0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.25
+
+# SLAM was started at world (-3.0, 0.15), with zero heading.
+# Fixed calibration of map coordinates relative to the workstation world.
+world_from_map: [-3.0, 0.15, 0.0]

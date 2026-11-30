@@ -33,8 +33,8 @@ ament_target_dependencies(check_iiwa_pregrasp kdl_parser urdf)
 install(TARGETS iiwa_effort_hold check_iiwa_pregrasp DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY assets config launch urdf worlds DESTINATION share/${PROJECT_NAME})
-install(FILES maps/workshop_slam.yaml maps/workshop_slam.pgm
-  DESTINATION share/${PROJECT_NAME}/maps)
+install(DIRECTORY maps/ DESTINATION share/${PROJECT_NAME}/maps
+  FILES_MATCHING PATTERN "*.yaml" PATTERN "*.pgm")
 install(FILES scripts/docking_timing.py scripts/navigation_wait.py scripts/descent_profile.py DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/industrial_cycle.py scripts/station_exchange.py scripts/dock_perception.py scripts/check_dock_pose.py scripts/visual_dock.py scripts/dock_trial.py scripts/measure_extraction.py DESTINATION lib/${PROJECT_NAME})
 if(BUILD_TESTING)

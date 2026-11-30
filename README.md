@@ -74,6 +74,13 @@ ros2 launch cartridge_sim industrial_cycle.launch.py max_cycles:=0 rviz:=true \
   2>&1 | tee /tmp/cartridge_industrial.log
 ```
 
+The industrial cycle loads `maps/industrial_slam.yaml` by default, using the
+LiDAR map acquired with SLAM Toolbox. The map YAML also records
+`world_from_map: [-3.0, 0.15, 0.0]`, the planar calibration for this acquisition
+started at the carrier spawn. The launch publishes that fixed transform; the
+mission transforms its initial pose and station goals into the saved map frame.
+A new mapping session requires checking this calibration.
+
 Continuous operation is the default. After each recharge, the carrier undocks
 and returns to the machine with the charged cartridge. Press Ctrl+C to stop the
 launch. Use `rviz:=false` for a run without RViz.
@@ -125,6 +132,35 @@ ros2 topic echo /cycle/state --qos-durability transient_local
 
 A `FAULT` message names the stage that stopped the sequence. Open the saved log
 to find the preceding motion, vision or grasp check.
+
+## Update the industrial SLAM map
+
+Start the final scene in mapping mode:
+
+```bash
+ros2 launch cartridge_sim industrial_cycle.launch.py mapping:=true rviz:=true
+```
+
+In another prepared container shell, drive slowly around the workshop:
+
+```bash
+ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args \
+  --remap cmd_vel:=/carrier/cmd_vel -p speed:=0.15 -p turn:=0.4
+```
+
+Press `k` to stop, then save while SLAM is still running:
+
+```bash
+ros2 run nav2_map_server map_saver_cli \
+  -f ~/ros2_ws/src/cartridge_sim/maps/industrial_slam \
+  --ros-args -p save_map_timeout:=30.0 -p map_subscribe_transient_local:=true
+```
+
+Saving replaces the YAML metadata. Check and restore the acquisition-specific
+`world_from_map` calibration described above before running the cycle.
+Stop the mapping launch before starting the automatic mission. Rebuild and
+source the workspace to install the saved map. The normal industrial launch
+loads it automatically; `map:=/absolute/path/map.yaml` selects another map.
 
 ## Run the single-station trial
 

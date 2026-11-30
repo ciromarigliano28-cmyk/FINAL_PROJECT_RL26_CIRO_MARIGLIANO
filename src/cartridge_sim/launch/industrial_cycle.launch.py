@@ -17,7 +17,7 @@ from launch_ros.actions import Node
 
 from cartridge_cycle.appearance import style_workshop
 from cartridge_cycle.layout import CARTRIDGE_MODELS, DOCK_STANDOFF, STATIONS
-from cartridge_cycle.layout import make_world, numbers, write_collision_map
+from cartridge_cycle.layout import make_world, numbers
 
 
 def setup(context):
@@ -45,18 +45,33 @@ def setup(context):
     }
     world = files / 'industrial.sdf'
     tree.write(world, encoding='utf-8', xml_declaration=True)
-    map_path = write_collision_map(tree, files)
+    mapping = value('mapping') == 'true'
+    map_path = None
+    world_from_map = [0.0, 0.0, 0.0]
+    if not mapping:
+        saved_map = value('map').strip()
+        map_path = Path(saved_map).expanduser().resolve()
+        if not map_path.is_file():
+            raise ValueError(f'Map YAML does not exist: {map_path}')
+        world_from_map = yaml.safe_load(map_path.read_text()).get('world_from_map', world_from_map)
+        if len(world_from_map) != 3 or not all(math.isfinite(v) for v in world_from_map):
+            raise ValueError('world_from_map must contain finite x, y and yaw')
     stamp = {'use_sim_time': True}
     docking_scale = float(value('docking_speed_scale'))
-    command_topic = '/carrier/cycle_cmd_vel'
+    command_topic = '/carrier/cmd_vel' if mapping else '/carrier/cycle_cmd_vel'
     actions = [
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=cleanup)])),
-        LogInfo(msg=f'Nav2 map generated from this workshop at {map_path}'),
-        include('workshop', world=str(world), gz_args=value('gz_args'), command_topic=command_topic),
-        include('navigation', start_workshop='false', map=str(map_path),
-                motion_speed_scale=value('docking_speed_scale')),
-        Node(package='tf2_ros', executable='static_transform_publisher', name='workshop_map',
-             arguments=['--frame-id', 'world', '--child-frame-id', 'map']),
+        LogInfo(msg='Industrial SLAM mapping enabled' if mapping else f'Nav2 map: {map_path}'),
+        include('workshop', world=str(world), gz_args=value('gz_args'),
+                command_topic=command_topic, slam='true' if mapping else 'false'),
+        *([] if mapping else [
+            include('navigation', start_workshop='false', map=str(map_path),
+                    motion_speed_scale=value('docking_speed_scale')),
+            Node(package='tf2_ros', executable='static_transform_publisher', name='workshop_map',
+                 arguments=['--x', str(world_from_map[0]), '--y', str(world_from_map[1]),
+                            '--yaw', str(world_from_map[2]),
+                            '--frame-id', 'world', '--child-frame-id', 'map']),
+        ]),
         Node(package='cartridge_sim', executable='dock_perception.py',
              parameters=[stamp, {'phase_controlled': True, 'publish_transfer_frames': False,
                                  'dock_standoff': DOCK_STANDOFF}], output='screen'),
@@ -124,7 +139,8 @@ def setup(context):
     # Both controller managers share one Gazebo process and plugin loader.
     # Bring up the next arm only after the previous controller loads finish.
     followups = dict(zip(spawners, [[arm_mounts[1]],
-                                    [LogInfo(msg='Both grippers configured and ready'), *station_nodes]]))
+                                    [LogInfo(msg='Both grippers configured and ready'),
+                                     *([] if mapping else station_nodes)]]))
 
     def controllers_ready(event, context):
         if context.is_shutdown or event.returncode != 0:
@@ -137,6 +153,8 @@ def setup(context):
             on_exit=controllers_ready)),
         arm_mounts[0],
     ])
+    if mapping:
+        return actions
     actions.append(Node(package='cartridge_sim', executable='industrial_cycle.py', output='screen',
                         parameters=[stamp, {
                             'command_topic': command_topic, 'motion_speed_scale': docking_scale,
@@ -151,6 +169,12 @@ def setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument('mapping', default_value='false', choices=['true', 'false'],
+                              description='Map the industrial scene with SLAM and manual driving.'),
+        DeclareLaunchArgument(
+            'map', default_value=str(Path(get_package_share_directory('cartridge_sim')) /
+                                     'maps' / 'industrial_slam.yaml'),
+            description='Saved SLAM map of the industrial workshop.'),
         DeclareLaunchArgument('gz_args', default_value='-r'),
         DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false'],
                               description='Show the Nav2 map and the three detection overlays.'),
