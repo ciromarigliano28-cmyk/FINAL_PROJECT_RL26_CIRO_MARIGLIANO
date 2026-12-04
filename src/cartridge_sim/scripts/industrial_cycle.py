@@ -21,7 +21,8 @@ from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from cartridge_sim.action import ExchangeCartridges
-from cartridge_cycle.geometry import footprint, measured_carrier_seat, on_seat, yaw_of
+from cartridge_sim.msg import CollabArmStatus, CollabCarrierState
+from cartridge_cycle.geometry import footprint, measured_carrier_seat, on_seat, stamp_ns, yaw_of
 from cartridge_cycle.layout import (CARRIER_START, CARTRIDGE_MODELS, CHARGED, CHARGER,
                                     DOCK_FINAL_ADVANCE, MACHINE, SPENT, STATIONS,
                                     rotate_xy, wrap)
@@ -29,6 +30,33 @@ from cartridge_cycle.plant import Plant
 from cartridge_cycle.runtime import PoseFeedback, Stable, Wait, latest_message, odometry_stopped
 from docking_timing import target_stale
 from visual_dock import VisualDock, align_heading, steering
+
+
+def flyby_entry_pose(station):
+    """Nav2 approach target at the start of the curved fly-by corridor."""
+    mx, my, _, myaw = station.mount
+    if station.name == MACHINE.name:
+        u, v, lyaw = -1.75, -0.65, 0.55   # world (1.75, -0.50, +32 deg)
+    else:
+        u, v, lyaw = -1.48, +0.65, -0.60  # world (-2.47, -0.50, +146 deg)
+    dx, dy = rotate_xy(u, v, myaw)
+    return mx + dx, my + dy, wrap(myaw + lyaw)
+
+
+def flyby_bezier_points(station, count=80):
+    """Smooth cubic Bezier curve in station-local (u, v) from curve entry to reach apex."""
+    if station.name == MACHINE.name:
+        p0, p1, p2, p3 = (-1.75, -0.65), (-1.28, -0.32), (-0.98, -0.04), (-0.74, -0.04)
+    else:
+        p0, p1, p2, p3 = (-1.48, +0.65), (-1.14, +0.34), (-0.96, +0.02), (-0.74, +0.02)
+    points = []
+    for i in range(count + 1):
+        s = i / count
+        om = 1.0 - s
+        u = om**3 * p0[0] + 3 * om**2 * s * p1[0] + 3 * om * s**2 * p2[0] + s**3 * p3[0]
+        v = om**3 * p0[1] + 3 * om**2 * s * p1[1] + 3 * om * s**2 * p2[1] + s**3 * p3[1]
+        points.append((u, v))
+    return points
 
 
 def dock_goal_in_odom(goal, transform):
@@ -49,23 +77,30 @@ class IndustrialCycle(VisualDock):
     def __init__(self):
         super().__init__('industrial_cycle')
         self.wait = Wait(self)
-        self.feedback = PoseFeedback(self)
+        self.feedback = PoseFeedback(self, on_update=self.wait.notify)
         self.plant = Plant(self, self.feedback)
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         self.cycles = self.declare_parameter('max_cycles', 0).value
         if self.cycles < 0:
             raise ValueError('max_cycles must be >= 0')
+        self.exchange_mode = self.declare_parameter('exchange_mode', 'docking').value
+        if self.exchange_mode not in ('docking', 'flyby'):
+            raise ValueError(f'Unsupported exchange_mode: {self.exchange_mode}')
         self.cycle = 0
         self.mode = 'locked'
         self.odom_samples = deque(maxlen=12)
         self.nav_command = None
         self.active_goal = None
+        self.collab_station = ''
+        self.collab_in_zone = False
+        self.arm_status = {}
+        self.pending_exchanges = {}
         self.nav_timeout = self.declare_parameter('navigation_timeout_sim', 120.0).value
         if not math.isfinite(self.nav_timeout) or self.nav_timeout <= 0:
             raise ValueError('navigation_timeout_sim must be positive')
         self.nav = ActionClient(self, NavigateToPose, '/navigate_to_pose')
-        self.nav_state = self.create_client(GetState, '/bt_navigator/get_state')
+        self.nav_state = self.create_client(GetState, '/velocity_smoother/get_state')
         self.initialpose = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
         self.exchanges = {name: ActionClient(self, ExchangeCartridges, f'/{station.namespace}/exchange')
                           for name, station in STATIONS.items()}
@@ -73,10 +108,47 @@ class IndustrialCycle(VisualDock):
         self.events = self.create_publisher(String, '/cycle/state', latched)
         self.vision = self.create_publisher(Bool, '/carrier/dock/vision_enabled', latched)
         self.vision.publish(Bool(data=False))
+        self.collab_pub = self.create_publisher(CollabCarrierState, '/carrier/collab/state', 1)
+        for name, station in STATIONS.items():
+            self.create_subscription(
+                CollabArmStatus, f'/{station.namespace}/collab/status',
+                lambda msg, key=name: self.on_arm_status(key, msg), qos_profile_sensor_data)
         self.create_subscription(Twist, '/cmd_vel', self.on_nav_command, qos_profile_sensor_data)
         self.create_subscription(Odometry, '/carrier/odom', self.on_odom, qos_profile_sensor_data)
         # A single output owns the carrier. Nav2 cannot move it while a KUKA is working.
         self.create_timer(0.05, self.command_gate, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.create_timer(0.04, self.publish_collab_state, clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def on_arm_status(self, station_name, message):
+        self.arm_status[station_name] = (message, time.monotonic())
+        self.wait.notify()
+
+    def publish_collab_state(self):
+        carrier = self.feedback.get('carrier')
+        odom = self.odom
+        if carrier is None:
+            return
+        msg = CollabCarrierState()
+        msg.header.frame_id = 'world'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.station = self.collab_station
+        msg.mode = self.exchange_mode
+        msg.in_zone = bool(self.collab_in_zone)
+        msg.pose.position.x = float(carrier.p[0])
+        msg.pose.position.y = float(carrier.p[1])
+        msg.pose.position.z = float(carrier.p[2])
+        msg.pose.orientation.z = math.sin(carrier.yaw / 2.0)
+        msg.pose.orientation.w = math.cos(carrier.yaw / 2.0)
+        if odom is not None:
+            vx, vy = rotate_xy(float(odom.twist.twist.linear.x), 0.0, carrier.yaw)
+            msg.twist.linear.x = vx
+            msg.twist.linear.y = vy
+            msg.twist.angular.z = float(odom.twist.twist.angular.z)
+        if self.collab_station in STATIONS:
+            st = STATIONS[self.collab_station]
+            msg.distance_to_station = math.hypot(
+                carrier.p[0] - st.mount[0], carrier.p[1] - st.mount[1])
+        self.collab_pub.publish(msg)
 
     def on_nav_command(self, command):
         if self.mode == 'navigation':
@@ -84,14 +156,16 @@ class IndustrialCycle(VisualDock):
 
     def on_odom(self, message):
         self.odom_samples.append(message)
+        self.wait.notify()
 
     @property
     def odom(self):
-        return latest_message(self, self.odom_samples, 0.35)
+        return latest_message(self, self.odom_samples, 0.45)
 
     def on_goal(self, message):
         if self.mode == 'vision':
             super().on_goal(message)
+            self.wait.notify()
 
     def command_gate(self):
         if self.mode == 'locked':
@@ -114,12 +188,40 @@ class IndustrialCycle(VisualDock):
     def interlock(self):
         if self.plant.fault:
             raise RuntimeError(self.plant.fault)
+        # Check any background station wrap-up (e.g., buffer->machine or park in flyby mode).
+        for name in list(self.pending_exchanges):
+            _, future, completed, _ = self.pending_exchanges[name]
+            if future.done():
+                self.pending_exchanges.pop(name)
+                outcome = future.result()
+                if outcome.status != GoalStatus.STATUS_SUCCEEDED:
+                    detail = getattr(outcome.result, 'detail', '')
+                    raise RuntimeError(f'{STATIONS[name].namespace} background wrap-up failed: {detail}')
+                if outcome.result.event != completed:
+                    raise RuntimeError(
+                        f'{STATIONS[name].namespace} returned unexpected event {outcome.result.event}')
+                self.event(completed, name)
+
+    async def finish_pending_exchange(self, station_name):
+        pending = self.pending_exchanges.pop(station_name, None)
+        if pending is None:
+            return
+        _, future, completed, _ = pending
+        station = STATIONS[station_name]
+        outcome = await self.wait.result(future, f'{station.namespace} background wrap-up',
+                                         sim=60.0, wall=240.0, guard=self.interlock)
+        if outcome.status != GoalStatus.STATUS_SUCCEEDED:
+            detail = getattr(outcome.result, 'detail', '')
+            raise RuntimeError(f'{station.namespace} background wrap-up failed: {detail}')
+        if outcome.result.event != completed:
+            raise RuntimeError(f'{station.namespace} returned unexpected event {outcome.result.event}')
+        self.event(completed, station_name)
 
     def stopped(self):
         return odometry_stopped(self.odom)
 
     async def stop_confirmed(self):
-        stable = Stable(0.35)
+        stable = Stable(0.12)
         def still():
             if not self.stopped():
                 stable.update(None, 0, None)
@@ -173,8 +275,6 @@ class IndustrialCycle(VisualDock):
             return False
 
         await self.wait.until(nav_active, 'Nav2 active', sim=120, wall=180)
-        await self.wait.until(lambda: all(c.server_is_ready() for c in self.exchanges.values()),
-                              'Station action servers', sim=120, wall=180)
         diagnosis = ''
 
         def inventory_ready():
@@ -185,7 +285,7 @@ class IndustrialCycle(VisualDock):
                 diagnosis = 'Missing fresh Gazebo poses for ' + ', '.join(missing)
                 return False
             seats = {'machine': MACHINE.seats['machine'],
-                     'bay_a': measured_carrier_seat(observations['carrier'], 'bay_a'),
+                     'bay': measured_carrier_seat(observations['carrier'], 'bay'),
                      'slot_1': CHARGER.seats['slot_1']}
             failures = []
             for name, (label, seat) in zip(CARTRIDGE_MODELS, seats.items()):
@@ -227,36 +327,53 @@ class IndustrialCycle(VisualDock):
         transform = self.buffer.lookup_transform('map', 'world', Time()).transform
         return dock_goal_in_odom(pose, transform)
 
-    async def navigate(self, station):
+    async def navigate(self, station, target_pose=None):
         self.event('NAVIGATING', station.name)
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
         goal.pose.header.stamp = self.get_clock().now().to_msg()
-        x, y, heading = self.world_pose_in_map(station.approach)
+        x, y, heading = self.world_pose_in_map(target_pose or station.approach)
         goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
         goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = math.sin(heading/2), math.cos(heading/2)
         self.mode = 'navigation'
         try:
             await self.action(self.nav, goal, f'Nav2 to {station.name}',
                               self.nav_timeout, self.interlock)
+        except RuntimeError:
+            body = self.feedback.get('carrier')
+            if body:
+                self.get_logger().error(
+                    f'NAV {station.name} FAILED at world=({body.p[0]:.2f},{body.p[1]:.2f},'
+                    f'{math.degrees(body.yaw):.0f}deg)')
+            raise
         finally:
             self.lock()
         await self.stop_confirmed()
 
     async def dock(self, station):
         self.event('DOCKING', station.name)
+        self.collab_station = station.name
+        self.collab_in_zone = True
         self.reset_tracking()
         self.mode = 'vision'
         self.vision.publish(Bool(data=True))
-        charger = station.name == CHARGER.name
+        used_odom_lock = False
         try:
-            standoff = (await self.locate_charger(station) if charger
-                        else await self.visual_standoff(station))
+            try:
+                standoff = await self.locate_station(station)
+                used_odom_lock = True
+            except RuntimeError as error:
+                if station.name == CHARGER.name:
+                    raise
+                self.get_logger().warning(
+                    f'Visual lock fallback at {station.name}: {error}; switching to closed-loop vision')
+                self.reset_tracking()
+                standoff = await self.visual_standoff(station)
         finally:
             self.lock()
             self.vision.publish(Bool(data=False))
-        if charger:
-            await self.approach_charger(standoff)
+        if used_odom_lock:
+            await self.approach_station(station, standoff)
         x, y, yaw = standoff
         dx, dy = rotate_xy(DOCK_FINAL_ADVANCE, 0.0, yaw)
         await self.final_approach((x + dx, y + dy, yaw))
@@ -323,16 +440,16 @@ class IndustrialCycle(VisualDock):
         return await self.wait.until(self.visual_goal_in_odom, 'Odometry at docking image time',
                                      sim=2, wall=20, guard=self.interlock)
 
-    async def locate_charger(self, station):
+    async def locate_station(self, station):
         # The station heading defines the docking axis. The camera measures the
-        # rib centre along that axis independently of noisy visual yaw estimates.
+        # rib centre along that axis in 3 consistent frames, then switches off.
         def world_to_odom():
             try:
                 return self.buffer.lookup_transform('odom', 'world', Time()).transform
             except TransformException:
                 return None
 
-        transform = await self.wait.until(world_to_odom, 'Charger heading in odometry',
+        transform = await self.wait.until(world_to_odom, f'{station.name} heading in odometry',
                                           sim=3, wall=25, guard=self.interlock)
         x, y, heading = dock_goal_in_odom(station.carrier_dock, transform)
         dx, dy = rotate_xy(self.standoff - DOCK_FINAL_ADVANCE, 0.0, heading)
@@ -366,24 +483,26 @@ class IndustrialCycle(VisualDock):
             px, py, yaw = target
             rx, ry = rotate_xy(self.standoff, 0.0, yaw)
             px, py = px + rx, py + ry
-            if math.hypot(px - expected_x, py - expected_y) > 0.27:
+            if math.hypot(px - expected_x, py - expected_y) > 0.35:
                 return None
             samples.append((used, px, py))
             matching = [(sx, sy) for stamp, sx, sy in samples if used - stamp <= 4_000_000_000
-                        and math.hypot(px - sx, py - sy) <= 0.045]
+                        and math.hypot(px - sx, py - sy) <= 0.055]
             if len(matching) < 3:
                 return None
             centers_x, centers_y = zip(*matching)
-            self.get_logger().info(f'Charger reference locked in odometry from {len(matching)} visual frames')
+            self.get_logger().info(
+                f'{station.name.title()} reference locked in odometry from {len(matching)} visual frames')
             return median(centers_x) - offset_x, median(centers_y) - offset_y, heading
 
-        return await self.wait.until(measure, 'Charger visual reference while facing the pedestal',
-                                     sim=12, wall=90, guard=self.interlock)
+        return await self.wait.until(measure, f'{station.name} visual reference while facing the pedestal',
+                                     sim=8, wall=45, guard=self.interlock)
 
-    async def approach_charger(self, standoff):
+    async def approach_station(self, station, standoff):
         self.mode = 'local'
         aligning = False
         x, y, heading = standoff
+        max_forward = 1.85 if station.name == MACHINE.name else 0.90
 
         def approach():
             nonlocal aligning
@@ -396,19 +515,22 @@ class IndustrialCycle(VisualDock):
             yaw = yaw_of(pose.orientation)
             dx, dy = x - pose.position.x, y - pose.position.y
             forward, side = rotate_xy(dx, dy, -heading)
-            if not -0.08 <= forward <= 0.76 or abs(side) > 0.28:
-                raise RuntimeError('Carrier exceeded the charger approach envelope')
+            if not -0.10 <= forward <= max_forward or abs(side) > 0.40:
+                raise RuntimeError(f'Carrier exceeded the {station.name} approach envelope')
             front, left = rotate_xy(dx, dy, -yaw)
             velocity, aligning, result = steering(front, left, wrap(heading - yaw), aligning)
             if velocity is None:
                 raise RuntimeError(result)
-            command.linear.x, command.angular.z = velocity
+            # Faster cruise in odometry while vision is off.
+            scale = max(self.motion_speed_scale, 1.8) if not aligning else self.motion_speed_scale
+            command.linear.x = velocity[0] * scale
+            command.angular.z = velocity[1] * scale
             self.command.publish(command)
             return result is not None
 
         try:
-            await self.wait.until(approach, 'Charger odometry approach to the docking axis',
-                                  sim=20, wall=130, guard=self.interlock)
+            await self.wait.until(approach, f'{station.name} odometry approach to the docking axis',
+                                  sim=20, wall=100, guard=self.interlock)
         finally:
             self.lock()
         await self.stop_confirmed()
@@ -427,16 +549,15 @@ class IndustrialCycle(VisualDock):
             x, y, yaw = target
             error = wrap(yaw - yaw_of(pose.orientation))
             distance, side = rotate_xy(x-pose.position.x, y-pose.position.y, -yaw)
-            if (distance < -0.017 or abs(side) > 0.075
-                    or math.hypot(pose.position.x-initial.x, pose.position.y-initial.y) > 0.30):
+            if (distance < -0.025 or abs(side) > 0.085
+                    or math.hypot(pose.position.x-initial.x, pose.position.y-initial.y) > 0.32):
                 raise RuntimeError('Carrier exceeded the final docking envelope')
-            if distance <= 0.006 and abs(error) < math.radians(1):
+            if distance <= 0.010 and abs(error) < math.radians(2):
                 return True
             twist = Twist()
-            # Do not accelerate the last contact-sensitive approach with the arm multiplier.
-            twist.angular.z = max(-0.16, min(0.16, 1.4*error))
-            if abs(error) < math.radians(3):
-                twist.linear.x = max(0.0, min(0.075, 1.05*distance))
+            twist.angular.z = max(-0.35, min(0.35, 1.8*error))
+            if abs(error) < math.radians(5):
+                twist.linear.x = max(0.0, min(0.18, 1.4*distance))
             self.command.publish(twist)
             return False
         try:
@@ -446,7 +567,8 @@ class IndustrialCycle(VisualDock):
             self.lock()
         await self.stop_confirmed()
 
-    async def leave(self):
+    async def leave(self, retreat_distance=0.35):
+        self.collab_in_zone = False
         self.event('UNDOCKING')
         await self.wait.until(self.stopped, 'Standstill before backing away', sim=5)
         origin = self.odom.pose.pose
@@ -462,18 +584,19 @@ class IndustrialCycle(VisualDock):
             distance, side = rotate_xy(pose.position.x-origin.position.x,
                                        pose.position.y-origin.position.y, -heading)
             angle = wrap(heading - yaw_of(pose.orientation))
-            if abs(side) > 0.045 or abs(angle) > 0.16 or distance < -0.38:
+            if abs(side) > 0.10 or abs(angle) > 0.20 or distance < -(retreat_distance + 0.12):
                 raise RuntimeError('Carrier exceeded odometry withdrawal bounds')
-            if distance <= -0.30:
+            if distance <= -retreat_distance:
                 return True
+            remaining = retreat_distance + distance
             command = Twist()
-            command.linear.x = -min(0.09, max(0.035, 0.7*(0.3+distance)))
-            command.angular.z = max(-0.12, min(0.12, 1.0*angle))
+            command.linear.x = -min(0.34, max(0.10, 1.4 * remaining))
+            command.angular.z = max(-0.28, min(0.28, 1.5 * angle))
             self.command.publish(command)
             return False
 
         try:
-            await self.wait.until(retreat, 'Back away from pedestal', sim=12, wall=80,
+            await self.wait.until(retreat, 'Back away from pedestal', sim=14, wall=80,
                                   guard=self.interlock)
         finally:
             self.lock()
@@ -481,6 +604,8 @@ class IndustrialCycle(VisualDock):
 
     async def exchange(self, station, ready, completed):
         self.event(ready, station.name)
+        await self.wait.until(self.exchanges[station.name].server_is_ready,
+                              f'{station.namespace} action server', sim=120, wall=180, guard=self.interlock)
 
         def exchange_guard():
             self.interlock()
@@ -497,35 +622,224 @@ class IndustrialCycle(VisualDock):
             raise RuntimeError(f'{station.namespace} returned unexpected event {outcome.event}')
         self.event(completed, station.name)
 
-    async def run(self):
+    async def flyby_exchange(self, station, ready, completed):
+        """Collaborative curved fly-by pass: no docking; real-time velocity coordination with KUKA."""
+        await self.finish_pending_exchange(station.name)
+        self.event(ready, f'{station.name} flyby')
+        await self.wait.until(self.exchanges[station.name].server_is_ready,
+                              f'{station.namespace} action server', sim=120, wall=180, guard=self.interlock)
+
+        self.collab_station = station.name
+        self.collab_in_zone = True
+        goal_sent_ns = self.get_clock().now().nanoseconds
+
+        def progress(message):
+            self.get_logger().info(f'{station.namespace} | {message.feedback.stage}')
+
+        goal_handle = await self.wait.result(
+            self.exchanges[station.name].send_goal_async(
+                ExchangeCartridges.Goal(cycle=self.cycle), feedback_callback=progress),
+            f'{station.namespace} flyby goal acceptance', sim=8, wall=45, guard=self.interlock)
+        if not goal_handle.accepted:
+            raise RuntimeError(f'{station.namespace} flyby goal rejected')
+        result_future = goal_handle.get_result_async()
+
+        pts = flyby_bezier_points(station)
+        mx, my, _, myaw = station.mount
+        exit_u = -1.55 if station.name == MACHINE.name else -1.42
+        departing = False
+        v_smooth = 0.0
+        last_sim = self.wait.now
+        last_phase = ''
+        self.mode = 'local'
+
+        def curve_step():
+            nonlocal departing, v_smooth, last_sim, last_phase
+            if result_future.done():
+                outcome = result_future.result()
+                if outcome.status != GoalStatus.STATUS_SUCCEEDED:
+                    detail = getattr(outcome.result, 'detail', '')
+                    raise RuntimeError(f'{station.namespace} flyby exchange failed: {detail}')
+                departing = True
+            carrier = self.feedback.get('carrier')
+            if carrier is None:
+                self.command.publish(Twist())
+                return False
+            u, v = rotate_xy(carrier.p[0] - mx, carrier.p[1] - my, -myaw)
+            lyaw = wrap(carrier.yaw - myaw)
+            if u > -0.695 or abs(v) > 1.35 or u < -2.45:
+                raise RuntimeError(
+                    f'Carrier exceeded {station.name} flyby envelope (u={u:.2f}, v={v:.2f})')
+
+            now_sim = self.wait.now
+            dt = max(0.01, min(0.15, now_sim - last_sim))
+            last_sim = now_sim
+
+            entry = self.arm_status.get(station.name)
+            fresh_status = (entry is not None and time.monotonic() - entry[1] < 1.0
+                            and stamp_ns(entry[0].header.stamp) > goal_sent_ns)
+            status = entry[0] if fresh_status else None
+            phase = status.phase if status is not None else 'APPROACH_CURVE'
+            if phase != last_phase:
+                last_phase = phase
+                self.get_logger().info(
+                    f'COLLAB {station.name} | phase={phase} u={u:.2f} v={v:.2f} '
+                    f'rec_v={status.recommended_linear_vel if status else 0.20:.3f} '
+                    f'manip={status.manipulability if status else 0.0:.3f}')
+            if status is not None and status.clear_to_depart:
+                departing = True
+
+            if departing:
+                if u <= exit_u:
+                    return True
+                v_target = -0.32
+            else:
+                v_target = float(status.recommended_linear_vel) if status is not None else 0.22
+                if v_target > 0.0:
+                    rem = -0.74 - u
+                    if rem <= 0.006:
+                        v_target = 0.0
+                    else:
+                        v_target = min(v_target, max(0.015, 1.4 * rem))
+                elif v_target < 0.0:
+                    rem_back = u - (-0.885)
+                    if rem_back <= 0.006:
+                        v_target = 0.0
+                    else:
+                        v_target = max(v_target, -max(0.015, 1.2 * rem_back))
+
+            max_acc = 0.45
+            dv = max(-max_acc * dt, min(max_acc * dt, v_target - v_smooth))
+            v_smooth += dv
+
+            # Pure-pursuit steering along the cubic Bezier curve (forward and reverse).
+            nearest = min(range(len(pts)), key=lambda i: (pts[i][0] - u)**2 + (pts[i][1] - v)**2)
+            if abs(v_smooth) < 0.005:
+                w_z = 0.0
+            elif v_smooth > 0.0:
+                target_pt = pts[-1]
+                for i in range(nearest, len(pts)):
+                    if math.hypot(pts[i][0] - u, pts[i][1] - v) >= 0.28:
+                        target_pt = pts[i]
+                        break
+                lx, ly = rotate_xy(target_pt[0] - u, target_pt[1] - v, -lyaw)
+                if u > -0.83 and abs(v - pts[-1][1]) < 0.06:
+                    w_z = max(-0.35, min(0.35, -1.8 * lyaw))
+                else:
+                    d2 = max(0.04, lx * lx + ly * ly)
+                    kappa = 2.0 * ly / d2
+                    w_z = max(-0.55, min(0.55, max(v_smooth, 0.07) * kappa))
+            else:
+                target_pt = pts[0]
+                for i in range(nearest, -1, -1):
+                    if math.hypot(pts[i][0] - u, pts[i][1] - v) >= 0.36:
+                        target_pt = pts[i]
+                        break
+                lx, ly = rotate_xy(target_pt[0] - u, target_pt[1] - v, -lyaw)
+                d2 = max(0.06, lx * lx + ly * ly)
+                kappa = 2.0 * ly / d2
+                w_z = max(-0.55, min(0.55, v_smooth * kappa))
+
+            cmd = Twist()
+            cmd.linear.x = float(v_smooth)
+            cmd.angular.z = float(w_z)
+            self.command.publish(cmd)
+            return False
+
         try:
-            self.event('INITIALIZING')
-            self.get_logger().info(f'Running {self.cycles} complete cycles' if self.cycles
-                                   else 'Continuous operation enabled (max_cycles=0)')
+            await self.wait.until(curve_step, f'{station.name} collaborative flyby pass',
+                                  sim=90.0, wall=360.0, guard=self.interlock)
+        except RuntimeError:
+            goal_handle.cancel_goal_async()
+            raise
+        finally:
+            self.lock()
+            self.collab_in_zone = False
+        await self.stop_confirmed()
+
+        # Register background wrap-up (buffer->machine or park) so carrier navigates away in parallel!
+        self.pending_exchanges[station.name] = (goal_handle, result_future, completed, self.cycle)
+        self.interlock()
+
+    async def run(self):
+        trial_wall = time.monotonic()
+        trial_sim = None
+        try:
+            self.event('INITIALIZING', f'mode={self.exchange_mode}')
+            self.get_logger().info(
+                f'Exchange mode: {self.exchange_mode} | '
+                + (f'Running {self.cycles} complete cycles' if self.cycles
+                   else 'Continuous operation enabled (max_cycles=0)'))
             await self.ready()
+            trial_sim = self.wait.now
+            startup_wall = time.monotonic() - trial_wall
+            self.get_logger().info(f'TIMING startup | {startup_wall:.2f} real s / {trial_sim:.2f} sim s')
             while rclpy.ok(context=self.context):
                 self.cycle += 1
-                await self.navigate(MACHINE)
-                await self.dock(MACHINE)
-                if self.cycle > 1:
-                    self.plant.calibrate(self.plant.at('machine'), self.wait.now)
-                await self.wait.until(lambda: self.plant.at('machine', SPENT),
-                                      'Machine cartridge spent', sim=920, wall=3600, guard=self.interlock)
-                await self.exchange(MACHINE, 'READY_FOR_SWAP', 'SWAP_COMPLETED')
-                await self.leave()
+                cycle_wall, cycle_sim = time.monotonic(), self.wait.now
 
-                await self.navigate(CHARGER)
-                await self.dock(CHARGER)
-                for key in CHARGER.seats:
-                    self.plant.calibrate(self.plant.at(key) if self.cycle > 1 else None, self.wait.now)
-                await self.wait.until(lambda: any(self.plant.at(key, CHARGED) for key in CHARGER.seats),
-                                      'Charged cartridge ready', sim=920, wall=3600, guard=self.interlock)
-                await self.exchange(CHARGER, 'READY_FOR_RECHARGE', 'RECHARGE_COMPLETED')
-                self.event('CYCLE_COMPLETED')
-                if self.cycles and self.cycle >= self.cycles:
-                    self.event('TRIAL_COMPLETED')
-                    return 0
-                await self.leave()
+                async def timed(label, coro):
+                    w0, s0 = time.monotonic(), self.wait.now
+                    result = await coro
+                    self.get_logger().info(
+                        f'TIMING cycle={self.cycle} {label} | '
+                        f'{time.monotonic() - w0:.2f} real s / {self.wait.now - s0:.2f} sim s')
+                    return result
+
+                async def wait_plant(predicate, label):
+                    if not predicate():
+                        self.get_logger().info(f'Waiting for {label} | inventory={self.plant.last}')
+                    await self.wait.until(predicate, label, sim=920, wall=3600, guard=self.interlock)
+
+                if self.exchange_mode == 'flyby':
+                    await timed('nav_machine', self.navigate(MACHINE, flyby_entry_pose(MACHINE)))
+                    await self.finish_pending_exchange(MACHINE.name)
+                    if self.cycle > 1:
+                        self.plant.calibrate(self.plant.at('machine'), self.wait.now)
+                    await wait_plant(lambda: self.plant.at('machine', SPENT), 'Machine cartridge spent')
+                    await timed('flyby_machine',
+                                self.flyby_exchange(MACHINE, 'READY_FOR_SWAP', 'SWAP_COMPLETED'))
+
+                    await timed('nav_charger', self.navigate(CHARGER, flyby_entry_pose(CHARGER)))
+                    await self.finish_pending_exchange(CHARGER.name)
+                    for key in CHARGER.seats:
+                        self.plant.calibrate(self.plant.at(key) if self.cycle > 1 else None, self.wait.now)
+                    await wait_plant(lambda: any(self.plant.at(key, CHARGED) for key in CHARGER.seats),
+                                     'Charged cartridge ready')
+                    await timed('flyby_charger',
+                                self.flyby_exchange(CHARGER, 'READY_FOR_RECHARGE', 'RECHARGE_COMPLETED'))
+                    if self.cycles and self.cycle >= self.cycles:
+                        for name in list(self.pending_exchanges):
+                            await self.finish_pending_exchange(name)
+                    self.event('CYCLE_COMPLETED',
+                               f'{time.monotonic() - cycle_wall:.2f} real s / {self.wait.now - cycle_sim:.2f} sim s')
+                    if self.cycles and self.cycle >= self.cycles:
+                        self.event('TRIAL_COMPLETED',
+                                   f'{time.monotonic() - trial_wall:.2f} real s / {self.wait.now:.2f} sim s')
+                        return 0
+                else:
+                    await timed('nav_machine', self.navigate(MACHINE))
+                    await timed('dock_machine', self.dock(MACHINE))
+                    if self.cycle > 1:
+                        self.plant.calibrate(self.plant.at('machine'), self.wait.now)
+                    await wait_plant(lambda: self.plant.at('machine', SPENT), 'Machine cartridge spent')
+                    await timed('swap_machine', self.exchange(MACHINE, 'READY_FOR_SWAP', 'SWAP_COMPLETED'))
+                    await timed('undock_machine', self.leave(0.85))
+
+                    await timed('nav_charger', self.navigate(CHARGER))
+                    await timed('dock_charger', self.dock(CHARGER))
+                    for key in CHARGER.seats:
+                        self.plant.calibrate(self.plant.at(key) if self.cycle > 1 else None, self.wait.now)
+                    await wait_plant(lambda: any(self.plant.at(key, CHARGED) for key in CHARGER.seats),
+                                     'Charged cartridge ready')
+                    await timed('recharge_charger', self.exchange(CHARGER, 'READY_FOR_RECHARGE', 'RECHARGE_COMPLETED'))
+                    self.event('CYCLE_COMPLETED',
+                               f'{time.monotonic() - cycle_wall:.2f} real s / {self.wait.now - cycle_sim:.2f} sim s')
+                    if self.cycles and self.cycle >= self.cycles:
+                        self.event('TRIAL_COMPLETED',
+                                   f'{time.monotonic() - trial_wall:.2f} real s / {self.wait.now:.2f} sim s')
+                        return 0
+                    await timed('undock_charger', self.leave(0.35))
             return 0
         except (RuntimeError, TransformException, ValueError) as error:
             if not rclpy.ok(context=self.context):

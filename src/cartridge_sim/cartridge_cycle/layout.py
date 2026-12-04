@@ -17,21 +17,22 @@ STATE_COLORS = {CHARGED: (0.025, 0.66, 0.92), SPENT: (0.98, 0.29, 0.025)}
 GUIDE_COLOR = (0.72, 0.05, 0.64)
 BED_COLOR = (0.19, 0.22, 0.23)
 CARRIER_START = (-3.0, 0.15, 0.0)
+
+# Flat, guide-free carrier deck covering the full 0.72 x 1.02 m tray.
 BAY_FORWARD = 0.105
 BAY_FLOOR = 0.61
-BAY_LIP = 0.65
-BAY_LATERAL = {'bay_a': -0.24, 'bay_b': 0.24}
-BAY_RAIL_OFFSET = 0.218
-BAY_RAIL_THICKNESS = 0.025
-BAY_HALF_WIDTH = BAY_RAIL_OFFSET - BAY_RAIL_THICKNESS / 2
-BAY_RAIL_Y = tuple(center + sign * BAY_RAIL_OFFSET
-                   for center in BAY_LATERAL.values() for sign in (-1, 1))
+BAY_DECK_LENGTH = 0.72
+BAY_DECK_WIDTH = 1.02
+BAY_HALF_X = 0.49   # Half-span along carrier Y (cartridge long axis).
+BAY_HALF_Y = 0.34   # Half-span along carrier X (cartridge short axis).
+DECK_FRICTION = 1.4
+
 FIXTURE_RAIL_THICKNESS = 0.020
 HANDLE_OFFSET = (0.0, -0.006658, 0.180)
 FRONT_OFFSET = -0.118
 FRONT_HEIGHT = 0.124
 HALF_CART = (0.18, 0.13)
-CARRY_HEIGHT = 1.12
+CARRY_HEIGHT = 1.135
 DOCK_STANDOFF = 0.66
 DOCK_FINAL_ADVANCE = 0.20
 
@@ -58,7 +59,13 @@ class Seat:
     half_x: float
     half_y: float
     lip: float
+    aim: tuple | None = None
+    open_surface: bool = False
     basis: np.ndarray | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def target_xy(self):
+        return (self.x, self.y) if self.aim is None else self.aim
 
     def local(self, x, y):
         return rotate_xy(x - self.x, y - self.y, -self.yaw)
@@ -75,6 +82,7 @@ class Station:
     mount: tuple
     approach: tuple
     seats: dict
+    park_seat: str
 
     @property
     def arm_frame(self):
@@ -87,9 +95,8 @@ class Station:
     @property
     def camera(self):
         x, y, _, yaw = self.mount
-        lateral_offset = 0.44 if self.name == 'machine' else 0.0
+        lateral_offset = 0.36 if self.name == 'machine' else 0.0
         dx, dy = rotate_xy(-0.36, lateral_offset, yaw)
-        # Limit occlusion of the far guide by a seated cartridge.
         return x + dx, y + dy, 3.70, yaw
 
     @property
@@ -99,24 +106,45 @@ class Station:
         return x + dx, y + dy, yaw
 
 
-MACHINE = Station('machine', 'kuka_1', (3.50, 0.15, 0.70, 0.0),
-                  (1.15, 0.15, 0.0),
-                  {'machine': Seat(3.50, 0.88, 0.86, 0.0, 0.205, 0.155, 0.89)})
-CHARGER = Station('charger', 'kuka_2', (-3.95, 0.15, 0.70, math.pi),
-                  (-2.58, 0.15, math.pi),
-                  {'slot_1': Seat(-3.95, -0.55, 0.86, math.pi, 0.217, 0.168, 0.89),
-                   'slot_2': Seat(-3.95, 0.85, 0.86, 0.0, 0.217, 0.168, 0.89)})
+# Open, guide-free buffer slab cantilevered beside the machine cabinet.
+# Slab bottom is at z=0.67 m (6 cm above the carrier deck) and support leg sits
+# at y>=0.75 m (clear of the docked carrier footprint y<=0.66 m).
+BUFFER_CENTER = (2.89, 0.72)
+BUFFER_SIZE = (0.40, 0.58)  # world X x world Y
+BUFFER_TOP = 0.69
+BUFFER_AIM = (2.94, 0.635)
+
+MACHINE = Station(
+    'machine', 'kuka_1', (3.50, 0.15, 0.70, 0.0),
+    (1.15, 0.15, 0.0),
+    {
+        'machine': Seat(3.50, 0.88, 0.86, 0.0, 0.220, 0.170, 0.89),
+        'buffer': Seat(BUFFER_CENTER[0], BUFFER_CENTER[1], BUFFER_TOP, math.pi / 2,
+                       BUFFER_SIZE[1] / 2, BUFFER_SIZE[0] / 2, BUFFER_TOP,
+                       aim=BUFFER_AIM, open_surface=True),
+    },
+    park_seat='machine',
+)
+CHARGER = Station(
+    'charger', 'kuka_2', (-3.95, 0.15, 0.70, math.pi),
+    (-2.58, 0.15, math.pi),
+    {
+        'slot_1': Seat(-3.95, -0.55, 0.86, math.pi, 0.232, 0.183, 0.89),
+        'slot_2': Seat(-3.95, 0.85, 0.86, 0.0, 0.232, 0.183, 0.89),
+    },
+    park_seat='slot_2',
+)
 STATIONS = {station.name: station for station in (MACHINE, CHARGER)}
 
 
 def carrier_seats(x, y, yaw):
-    seats = {}
-    for name, lateral in BAY_LATERAL.items():
-        dx, dy = rotate_xy(BAY_FORWARD, lateral, yaw)
-        # Cartridge long axis is across the direction of travel.
-        seats[name] = Seat(x + dx, y + dy, BAY_FLOOR, wrap(yaw + math.pi/2),
-                           BAY_HALF_WIDTH, 0.174, BAY_LIP)
-    return seats
+    ax, ay = rotate_xy(BAY_FORWARD, 0.0, yaw)
+    # Entire flat carrier deck is one open seat; preferred drop point is BAY_FORWARD ahead.
+    return {
+        'bay': Seat(x, y, BAY_FLOOR, wrap(yaw + math.pi / 2),
+                    BAY_HALF_X, BAY_HALF_Y, BAY_FLOOR,
+                    aim=(x + ax, y + ay), open_surface=True),
+    }
 
 
 def numbers(values):
@@ -141,13 +169,38 @@ def material(visual, color, glow=0.0):
         append(node, 'emissive', numbers(tuple(glow*c for c in color) + (1.0,)))
 
 
-def box(link, name, xyz, size, color, glow=0.0):
+def set_friction(collision, mu):
+    old = collision.find('surface')
+    if old is not None:
+        collision.remove(old)
+    ode = append(append(append(collision, 'surface'), 'friction'), 'ode')
+    append(ode, 'mu', numbers((mu,)))
+    append(ode, 'mu2', numbers((mu,)))
+
+
+def box(link, name, xyz, size, color, glow=0.0, friction=None):
     for kind in ('collision', 'visual'):
         node = append(link, kind, name=f'{name}_{kind}')
         append(node, 'pose', numbers((*xyz, 0, 0, 0)))
         append(append(append(node, 'geometry'), 'box'), 'size', numbers(size))
         if kind == 'visual':
             material(node, color, glow)
+            append(node, 'cast_shadows', 'false')
+        elif friction is not None:
+            set_friction(node, friction)
+
+
+def make_buffer(world):
+    model = append(world, 'model', name='machine_buffer')
+    append(model, 'static', 'true')
+    append(model, 'pose', f'{BUFFER_CENTER[0]:.6g} {BUFFER_CENTER[1]:.6g} 0 0 0 0')
+    link = append(model, 'link', name='body')
+    # Flat open top surface (z=0.67..0.69 m) with no guides.
+    box(link, 'buffer_top', (0.0, 0.0, BUFFER_TOP - 0.01),
+        (BUFFER_SIZE[0], BUFFER_SIZE[1], 0.02), BED_COLOR, friction=DECK_FRICTION)
+    # Support column tucked at the northeast corner (world x=2.82..3.08, y=0.76..0.98).
+    box(link, 'buffer_cabinet', (0.06, 0.15, (BUFFER_TOP - 0.02) / 2),
+        (0.26, 0.22, BUFFER_TOP - 0.02), BED_COLOR)
 
 
 def make_charger(world):
@@ -162,7 +215,8 @@ def make_charger(world):
         y = seat.y - CHARGER.mount[1]
         length, width = 2 * seat.half_x, 2 * seat.half_y
         box(link, f'{name}_cabinet', (0, y, 0.42), (0.46, 0.37, 0.84), BED_COLOR)
-        box(link, f'{name}_bed', (0, y, 0.85), (length + 2*rail, width + 2*rail, 0.02), BED_COLOR)
+        box(link, f'{name}_bed', (0, y, 0.85), (length + 2*rail, width + 2*rail, 0.02),
+            BED_COLOR, friction=DECK_FRICTION)
         for j, sign in enumerate((-1, 1)):
             box(link, f'{name}_end_{j}', (sign * (seat.half_x + rail/2), y, 0.875),
                 (rail, width + 2*rail, 0.03), BED_COLOR)
@@ -184,45 +238,76 @@ def make_camera(world, station):
     append(sensor, 'pose', numbers((0, 0, 0, 0, math.pi/2, 0)))
     append(sensor, 'topic', f'/{station.namespace}/overhead/image_raw')
     append(sensor, 'always_on', 'false')
-    append(sensor, 'update_rate', '5')
+    append(sensor, 'update_rate', '10')
     camera = append(sensor, 'camera')
     append(camera, 'horizontal_fov', '1.07')
     append(camera, 'camera_info_topic', f'/{station.namespace}/overhead/camera_info')
     image = append(camera, 'image')
-    append(image, 'width', '960')
-    append(image, 'height', '960')
+    append(image, 'width', '640')
+    append(image, 'height', '640')
     append(image, 'format', 'R8G8B8')
     clip = append(camera, 'clip')
     append(clip, 'near', '0.1')
     append(clip, 'far', '5.0')
 
 
-def make_world(source):
-    """Build a separate world from the validated scene without changing its trial."""
+def configure_simulation(world, physics_step=0.01, real_time_factor=2.5):
+    old_physics = world.find('physics')
+    if old_physics is not None:
+        world.remove(old_physics)
+    physics = xml.Element('physics', name='industrial_physics', type='ignored')
+    append(physics, 'max_step_size', numbers((physics_step,)))
+    append(physics, 'real_time_factor', numbers((real_time_factor,)))
+    world.insert(0, physics)
+
+    old_scene = world.find('scene')
+    if old_scene is not None:
+        world.remove(old_scene)
+    scene = xml.Element('scene')
+    append(scene, 'ambient', '0.52 0.54 0.56 1')
+    append(scene, 'background', '0.16 0.18 0.20 1')
+    append(scene, 'shadows', 'false')
+    world.insert(1, scene)
+
+    for light in world.findall('light'):
+        shadow = light.find('cast_shadows')
+        if shadow is None:
+            append(light, 'cast_shadows', 'false')
+        else:
+            shadow.text = 'false'
+
+
+def make_world(source, physics_step=0.01, real_time_factor=2.5):
+    """Build the guide-free industrial world from the validated base scene."""
     tree = xml.parse(source)
     world = tree.getroot().find('world')
+    configure_simulation(world, physics_step=physics_step, real_time_factor=real_time_factor)
+
     carrier = world.find("model[@name='carrier']")
     carrier.find('pose').text = numbers((*CARRIER_START[:2], 0, 0, 0, CARRIER_START[2]))
     carrier.remove(carrier.find("joint[@name='spare_mount']"))
     carrier.remove(carrier.find("link[@name='spare_filter']"))
     base = carrier.find("link[@name='base_link']")
-    for prefix, center in (('spare', -0.24), ('return', 0.24)):
-        for kind in ('collision', 'visual'):
-            bed = base.find(f"{kind}[@name='{prefix}_bed_{kind}']")
-            bed_size = bed.find('geometry/box/size')
-            length, width, height = map(float, bed_size.text.split())
-            bed_size.text = numbers((length, max(width, 2*BAY_RAIL_OFFSET + BAY_RAIL_THICKNESS), height))
-            if kind == 'visual':
-                material(bed, BED_COLOR)
-            for part, side in (('left_lip', -1), ('right_lip', 1)):
-                rail = base.find(f"{kind}[@name='{prefix}_{part}_{kind}']")
-                rail.find('pose').text = numbers((0, center + side*BAY_RAIL_OFFSET, 0.63, 0, 0, 0))
-                if kind == 'visual':
-                    material(rail, GUIDE_COLOR, 0.20)
-            base.remove(base.find(f"{kind}[@name='{prefix}_stop_{kind}']"))
-        for suffix, x in (('front', 0.290), ('rear', -0.080)):
-            box(base, f'{prefix}_{suffix}_stop', (x, center, 0.63),
-                (0.022, 2*BAY_HALF_WIDTH, 0.040), BED_COLOR)
+    # Remove both old narrow guided bays completely.
+    for prefix in ('spare', 'return'):
+        for part in ('bed', 'left_lip', 'right_lip', 'stop'):
+            for kind in ('collision', 'visual'):
+                node = base.find(f"{kind}[@name='{prefix}_{part}_{kind}']")
+                if node is not None:
+                    base.remove(node)
+    # Add one full-deck flat, guide-free, high-friction surface at z=0.61 m.
+    box(base, 'flat_bed', (0.0, 0.0, BAY_FLOOR - 0.005),
+        (BAY_DECK_LENGTH, BAY_DECK_WIDTH, 0.01), BED_COLOR, friction=DECK_FRICTION)
+
+    # Render the dock camera only while dock_perception subscribes to it, at 8 Hz.
+    dock_camera = base.find("sensor[@name='dock_camera']")
+    if dock_camera is not None:
+        always_on = dock_camera.find('always_on')
+        if always_on is not None:
+            always_on.text = 'false'
+        rate = dock_camera.find('update_rate')
+        if rate is not None:
+            rate.text = '8'
 
     original_pedestal = world.find("model[@name='arm_pedestal']")
     pedestal = deepcopy(original_pedestal)
@@ -233,12 +318,17 @@ def make_world(source):
     for name, station in (('home_bay', CHARGER), ('exchange_bay', MACHINE)):
         x, y, heading = station.carrier_dock
         world.find(f"model[@name='{name}']/pose").text = numbers((x, y, 0, 0, 0, heading))
+    make_buffer(world)
     make_charger(world)
     for station in STATIONS.values():
         make_camera(world, station)
+
     machine_socket = world.find("model[@name='cartridge_station']/link")
     seat = MACHINE.seats['machine']
     rail = FIXTURE_RAIL_THICKNESS
+    socket_seat_col = machine_socket.find("collision[@name='socket_seat_collision']")
+    if socket_seat_col is not None:
+        set_friction(socket_seat_col, DECK_FRICTION)
     for kind in ('collision', 'visual'):
         floor_pose = machine_socket.findtext(f"{kind}[@name='socket_seat_{kind}']/pose")
         x, y = map(float, floor_pose.split()[:2])
@@ -255,6 +345,13 @@ def make_world(source):
     spent = world.find("model[@name='spent_filter']")
     for item in list(spent.findall('link/sensor')):
         spent.find('link').remove(item)
+    base_col = spent.find("link/collision[@name='filter_base_collision']")
+    if base_col is not None:
+        set_friction(base_col, DECK_FRICTION)
+    handle_col = spent.find("link/collision[@name='handle_grip_collision']")
+    if handle_col is not None:
+        set_friction(handle_col, 1.8)
+
     def paint(model, state):
         for item in model.findall('link/visual'):
             name = item.get('name')
@@ -262,17 +359,20 @@ def make_world(source):
                 material(item, STATE_COLORS[state], 0.20)
             elif name.startswith(('rear_face', 'left_frame', 'right_frame', 'filter_fin')):
                 material(item, BED_COLOR if 'fin' not in name else (0.63, 0.66, 0.68))
+
     paint(spent, SPENT)
+    bay_start = carrier_seats(*CARRIER_START)['bay']
     start_poses = (
-        carrier_seats(*CARRIER_START)['bay_a'],
-        CHARGER.seats['slot_1'],
+        (*bay_start.target_xy, bay_start.z, bay_start.yaw),
+        (CHARGER.seats['slot_1'].x, CHARGER.seats['slot_1'].y,
+         CHARGER.seats['slot_1'].z, CHARGER.seats['slot_1'].yaw),
     )
     # All three units have the same physical geometry and mass as the tested
     # movable cartridge. Charge changes the paint, never the physics entity.
-    for name, seat in zip(CARTRIDGE_MODELS[1:], start_poses):
+    for name, (px, py, pz, pyaw) in zip(CARTRIDGE_MODELS[1:], start_poses):
         model = deepcopy(spent)
         model.set('name', name)
-        model.find('pose').text = numbers((seat.x, seat.y, seat.z, 0, 0, seat.yaw))
+        model.find('pose').text = numbers((px, py, pz, 0, 0, pyaw))
         paint(model, CHARGED)
         world.append(model)
     for name in CARTRIDGE_MODELS:

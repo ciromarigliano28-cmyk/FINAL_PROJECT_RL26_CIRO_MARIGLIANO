@@ -36,7 +36,10 @@ def setup(context):
     def cleanup(_context):
         directory.cleanup()
 
-    tree = make_world(share / 'worlds/workshop.sdf')
+    physics_step = float(value('physics_step'))
+    real_time_factor = float(value('real_time_factor'))
+    tree = make_world(share / 'worlds/workshop.sdf',
+                      physics_step=physics_step, real_time_factor=real_time_factor)
     style_workshop(tree.find('world'), share / 'assets' / 'industrial')
     inertial = tree.find("world/model[@name='spent_filter']/link/inertial")
     payload = {
@@ -58,10 +61,12 @@ def setup(context):
             raise ValueError('world_from_map must contain finite x, y and yaw')
     stamp = {'use_sim_time': True}
     docking_scale = float(value('docking_speed_scale'))
+    exchange_mode = value('exchange_mode')
     command_topic = '/carrier/cmd_vel' if mapping else '/carrier/cycle_cmd_vel'
     actions = [
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=cleanup)])),
-        LogInfo(msg='Industrial SLAM mapping enabled' if mapping else f'Nav2 map: {map_path}'),
+        LogInfo(msg='Industrial SLAM mapping enabled' if mapping
+                else f'Nav2 map: {map_path} | exchange_mode: {exchange_mode}'),
         include('workshop', world=str(world), gz_args=value('gz_args'),
                 command_topic=command_topic, slam='true' if mapping else 'false'),
         *([] if mapping else [
@@ -72,9 +77,11 @@ def setup(context):
                             '--yaw', str(world_from_map[2]),
                             '--frame-id', 'world', '--child-frame-id', 'map']),
         ]),
-        Node(package='cartridge_sim', executable='dock_perception.py',
-             parameters=[stamp, {'phase_controlled': True, 'publish_transfer_frames': False,
-                                 'dock_standoff': DOCK_STANDOFF}], output='screen'),
+        *([] if (not mapping and exchange_mode == 'flyby') else [
+            Node(package='cartridge_sim', executable='dock_perception.py',
+                 parameters=[stamp, {'phase_controlled': True, 'publish_transfer_frames': False,
+                                     'dock_standoff': DOCK_STANDOFF}], output='screen'),
+        ]),
         Node(package='rviz2', executable='rviz2', name='industrial_rviz',
              arguments=['-d', str(share / 'config/industrial_cycle.rviz')], parameters=[stamp],
              condition=IfCondition(LaunchConfiguration('rviz')), output='screen'),
@@ -92,8 +99,17 @@ def setup(context):
     controllers = {}
     for station in STATIONS.values():
         namespace = station.namespace
-        controllers.update(yaml.safe_load(
-            controller_template.replace('/iiwa/', f'/{namespace}/').replace('iiwa_', f'{namespace}_')))
+        parsed = yaml.safe_load(
+            controller_template.replace('/iiwa/', f'/{namespace}/').replace('iiwa_', f'{namespace}_'))
+        # Tune industrial gripper gains for 0.01 kg fingers at 100 Hz (dt=0.01 s):
+        # ff_velocity_scale=0.40 matches the 0.40 N/(m/s) joint damping directly.
+        gripper_params = parsed[f'/{namespace}/gripper_controller']['ros__parameters']
+        for side in ('upper', 'lower'):
+            joint = f'{namespace}_{side}_finger_joint'
+            gripper_params['gains'][joint] = {
+                'p': 35.0, 'i': 45.0, 'd': 0.25, 'i_clamp': 0.30, 'ff_velocity_scale': 0.40}
+            gripper_params['constraints'][joint] = {'goal': 0.003}
+        controllers.update(parsed)
     controller_config = files / 'industrial_controllers.yaml'
     controller_config.write_text(yaml.safe_dump(controllers, sort_keys=False))
 
@@ -105,6 +121,7 @@ def setup(context):
         arm_mounts.append(include(
             'iiwa_mount', start_workshop='false', command_interface='effort',
             arm_model=namespace, arm_namespace=namespace, cycle_mode='true',
+            rapid_cycle=value('rapid_cycle'), industrial_gripper='true',
             open_gripper='true', publish_machine_frames='false',
             mount_xyz=numbers(station.mount[:3]), mount_rpy=numbers((0, 0, station.mount[3])),
             tcp_frame=f'{namespace}_gripper_tcp', controller_config=str(controller_config),
@@ -134,13 +151,19 @@ def setup(context):
         ])
         station_nodes.append(
             Node(package='cartridge_sim', executable='station_exchange.py', namespace=namespace,
-                 parameters=[stamp, payload, {'station': station.name}], output='screen'))
+                 parameters=[stamp, payload, {'station': station.name,
+                                              'exchange_mode': exchange_mode,
+                                              'rapid_cycle': value('rapid_cycle') == 'true',
+                                              'industrial_gripper': True}], output='screen'))
 
     # Both controller managers share one Gazebo process and plugin loader.
-    # Bring up the next arm only after the previous controller loads finish.
-    followups = dict(zip(spawners, [[arm_mounts[1]],
-                                    [LogInfo(msg='Both grippers configured and ready'),
-                                     *([] if mapping else station_nodes)]]))
+    # Start kuka_1's station node immediately as kuka_2 begins spawning so kuka_1
+    # pre-positions itself while the carrier navigates to the machine.
+    followups = {
+        spawners[0]: ([arm_mounts[1]] if mapping else [station_nodes[0], arm_mounts[1]]),
+        spawners[1]: [LogInfo(msg='Both grippers configured and ready'),
+                      *([] if mapping else [station_nodes[1]])],
+    }
 
     def controllers_ready(event, context):
         if context.is_shutdown or event.returncode != 0:
@@ -158,6 +181,7 @@ def setup(context):
     actions.append(Node(package='cartridge_sim', executable='industrial_cycle.py', output='screen',
                         parameters=[stamp, {
                             'command_topic': command_topic, 'motion_speed_scale': docking_scale,
+                            'exchange_mode': exchange_mode,
                             'dock_standoff': DOCK_STANDOFF,
                             'navigation_timeout_sim': float(value('navigation_timeout_sim')),
                             'max_cycles': int(value('max_cycles')),
@@ -169,6 +193,13 @@ def setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument(
+            'exchange_mode', default_value='docking', choices=['docking', 'flyby'],
+            description='docking: visual rib docking + anticipatory real-time arm tracking; '
+                        'flyby: no docking, curved pass with real-time on-the-fly handover.'),
+        DeclareLaunchArgument('rapid_cycle', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('physics_step', default_value='0.01', choices=['0.005', '0.01']),
+        DeclareLaunchArgument('real_time_factor', default_value='2.5'),
         DeclareLaunchArgument('mapping', default_value='false', choices=['true', 'false'],
                               description='Map the industrial scene with SLAM and manual driving.'),
         DeclareLaunchArgument(
@@ -178,9 +209,9 @@ def generate_launch_description():
         DeclareLaunchArgument('gz_args', default_value='-r'),
         DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false'],
                               description='Show the Nav2 map and the three detection overlays.'),
-        DeclareLaunchArgument('docking_speed_scale', default_value='1.75',
+        DeclareLaunchArgument('docking_speed_scale', default_value='1.5',
                               choices=['1.0', '1.25', '1.5', '1.75', '2.0']),
-        DeclareLaunchArgument('arm_speed_scale', default_value='1.75',
+        DeclareLaunchArgument('arm_speed_scale', default_value='3.0',
                               choices=['1.0', '1.25', '1.5', '1.75', '2.0', '2.25', '2.5', '2.75', '3.0']),
         DeclareLaunchArgument('max_cycles', default_value='0',
                               description='0 runs continuously until shutdown. A positive value limits complete cycles.'),

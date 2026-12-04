@@ -15,7 +15,7 @@ from docking_timing import target_stale, recovery_timing
 def align_heading(yaw_error):
     if abs(yaw_error) <= math.radians(4):
         return 0.0
-    return max(-0.18, min(0.18, yaw_error))
+    return max(-0.26, min(0.26, 1.2 * yaw_error))
 
 
 def steering(x, y, yaw, aligning):
@@ -30,8 +30,8 @@ def steering(x, y, yaw, aligning):
     bearing = math.atan2(y, x)
     if abs(bearing) > math.radians(65):
         return None, aligning, 'Exchange goal is outside the forward approach sector'
-    speed = min(0.12, 0.55 * distance) if abs(bearing) < math.radians(30) else 0.0
-    return (speed, max(-0.25, min(0.25, 1.4 * bearing))), aligning, None
+    speed = min(0.16, 0.65 * distance) if abs(bearing) < math.radians(30) else 0.0
+    return (speed, max(-0.32, min(0.32, 1.6 * bearing))), aligning, None
 
 
 class VisualDock(Node):
@@ -140,12 +140,12 @@ class VisualDock(Node):
                 self.command.publish(Twist())
                 if self.settle_until is None:
                     # Count only images captured after the stop has settled.
-                    self.settle_until = self.get_clock().now().nanoseconds + 400_000_000
+                    self.settle_until = self.get_clock().now().nanoseconds + 150_000_000
                     self.confirmed_frames = 0
                 if self.stamp > self.settle_until and self.stamp != self.confirmed_stamp:
                     self.confirmed_stamp = self.stamp
                     self.confirmed_frames += 1
-                if self.confirmed_frames >= 5:
+                if self.confirmed_frames >= 2:
                     self.result = result
                     self.success = True
                 return

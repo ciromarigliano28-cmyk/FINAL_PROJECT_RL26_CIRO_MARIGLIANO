@@ -36,6 +36,7 @@ def mount_arm(context):
         Command([
             FindExecutable(name='xacro'), ' "', model, '" command_interface:=', mode,
             ' open_gripper:=', value('open_gripper'),
+            ' industrial_gripper:=', value('industrial_gripper'),
             ' arm_namespace:=', namespace, ' arm_prefix:=', arm_prefix,
             ' mount_xyz:="', value('mount_xyz'), '"',
             ' mount_rpy:="', value('mount_rpy'), '"',
@@ -79,6 +80,7 @@ def mount_arm(context):
             'use_sim_time': True,
             'arm_prefix': arm_prefix,
             'cycle_mode': cycle_mode,
+            'rapid_cycle': flag('rapid_cycle'),
             'motion_speed_scale': float(value('motion_speed_scale')),
             'placement_speed_scale': float(value('placement_speed_scale')),
             'extraction_distance_mm': float(value('extraction_distance_mm')),
@@ -131,8 +133,7 @@ def mount_arm(context):
         if context.is_shutdown:
             return []
         if event.returncode == 0:
-            # Subscribe before the joint state broadcaster starts publishing.
-            return [effort_hold, spawner] if cycle_mode else [spawner]
+            return [] if cycle_mode else [spawner]
         return failed(f'Failed to spawn {namespace} in the workshop.')
 
     def after_gripper(event, context):
@@ -235,6 +236,7 @@ def mount_arm(context):
         RegisterEventHandler(OnProcessExit(target_action=spawner, on_exit=after_controllers)),
         *cycle_handlers,
         spawn,
+        *([effort_hold, spawner] if cycle_mode else []),
     ]
 
 
@@ -249,6 +251,7 @@ def generate_launch_description():
         DeclareLaunchArgument('mount_xyz', default_value='3.5 0.15 0.70'),
         DeclareLaunchArgument('mount_rpy', default_value='0 0 0'),
         DeclareLaunchArgument('tcp_frame', default_value='gripper_tcp'),
+        DeclareLaunchArgument('rapid_cycle', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('cycle_mode', default_value='false'),
         DeclareLaunchArgument('publish_machine_frames', default_value='true'),
         DeclareLaunchArgument('controller_config', default_value=PathJoinSubstitution(
@@ -256,6 +259,7 @@ def generate_launch_description():
         DeclareLaunchArgument('command_interface', default_value='position',
                               choices=['position', 'effort']),
         DeclareLaunchArgument('open_gripper', default_value='false'),
+        DeclareLaunchArgument('industrial_gripper', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('placement_speed_scale', default_value='1.0'),
         DeclareLaunchArgument('extraction_distance_mm', default_value='32.0'),
         DeclareLaunchArgument('extraction_kp', default_value='18.0'),

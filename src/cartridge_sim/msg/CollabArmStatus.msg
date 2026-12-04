@@ -1,0 +1,10 @@
+std_msgs/Header header
+string station
+string phase
+bool tracking_active
+bool in_reach
+bool clear_to_depart
+float64 tracking_error_mm
+float64 manipulability
+float64 recommended_linear_vel
+float64 recommended_angular_vel

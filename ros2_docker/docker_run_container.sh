@@ -2,7 +2,7 @@
 
 if [[ ( $@ == "--help") ||  $@ == "-h" ]]
 then 
-	echo "Usage: $0 [IMAGE_NAME] [CONTAINER_NAME] [FOLDER_NAME]"
+	echo "Usage: $0 [IMAGE_NAME] [CONTAINER_NAME] [FOLDER_NAME] [--headless]"
 else
 	if [[ ($# -eq 0 ) ]]
 	then 
@@ -68,6 +68,7 @@ else
 		img_name=$1
 		cont_name=$2
 		fold_name=$3
+		mode_flag=$4
 	fi 	
 
 	if [ ! -d /home/$USER/$fold_name ] 
@@ -77,7 +78,20 @@ else
 		#exit 0
 	fi
 
-	xhost +local:root
-	docker run --privileged --rm -it --name=$cont_name --net=host --env="DISPLAY=$DISPLAY" --volume="/tmp/.X11-unix:/tmp/.X11-unix:ro" --volume=/home/$USER/$fold_name:/home/user/ros2_ws/src $img_name
-	xhost -local:root
+	if [[ "$mode_flag" == "--headless" ]]
+	then
+		docker run --rm -it --name=$cont_name \
+			--network none --shm-size=256m \
+			--env="ROS_DOMAIN_ID=73" \
+			--env="IGN_PARTITION=cartridge_headless" \
+			--env="LIBGL_ALWAYS_SOFTWARE=1" \
+			--env="GALLIUM_DRIVER=llvmpipe" \
+			--env="LP_NUM_THREADS=4" \
+			--volume=/home/$USER/$fold_name:/home/user/ros2_ws/src \
+			$img_name
+	else
+		xhost +local:root
+		docker run --privileged --rm -it --name=$cont_name --net=host --env="DISPLAY=$DISPLAY" --volume="/tmp/.X11-unix:/tmp/.X11-unix:ro" --volume=/home/$USER/$fold_name:/home/user/ros2_ws/src $img_name
+		xhost -local:root
+	fi
 fi

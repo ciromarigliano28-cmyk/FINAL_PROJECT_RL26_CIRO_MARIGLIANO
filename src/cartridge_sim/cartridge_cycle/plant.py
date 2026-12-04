@@ -49,8 +49,8 @@ class Plant:
         self.estimated_recharge = 45.0
         self.items = {name: Cartridge(SPENT if i == 0 else CHARGED)
                       for i, name in enumerate(CARTRIDGE_MODELS)}
-        self.fixtures = MACHINE.seats | CHARGER.seats
-        self.dwell = {name: Stable(0.40) for name in self.items}
+        self.fixtures = {'machine': MACHINE.seats['machine'], **CHARGER.seats}
+        self.dwell = {name: Stable(0.35) for name in self.items}
         self.fault = None
         self.last = ''
         self.publisher = node.create_publisher(String, '/cycle/inventory',
@@ -96,7 +96,7 @@ class Plant:
             if body is None:
                 continue
             seat = next((key for key, fixture in self.fixtures.items()
-                         if on_seat(body, fixture) and footprint(body, fixture)[1] <= 0.0015), '')
+                         if on_seat(body, fixture) and footprint(body, fixture)[1] <= 0.004), '')
             if seat != item.seat:
                 item.seat, item.inserted, item.due = '', 0.0, 0.0
                 sample = (seat, body.p)

@@ -2,7 +2,7 @@
 
 import math
 
-from cartridge_cycle.layout import BAY_LATERAL, CARTRIDGE_MODELS, STATIONS, append, material, numbers
+from cartridge_cycle.layout import CARTRIDGE_MODELS, STATIONS, append, material, numbers
 
 
 BLACK = (0.055, 0.061, 0.063)
@@ -143,6 +143,10 @@ def stations(world, assets):
         cylinder(machine, f'machine_control_{i}', (x, -.756, .693), .009, .014, LIGHT, FRONT)
     cylinder(machine, 'machine_stop_button', (.136, -.759, .693), .020, .021, (.53, .25, .24), FRONT)
 
+    buffer_link = world.find("model[@name='machine_buffer']/link")
+    if buffer_link is not None:
+        paint(buffer_link, {'buffer_top_visual': STEEL, 'buffer_cabinet_visual': PANEL})
+
     charger = world.find("model[@name='charging_station']/link")
     for i, y in enumerate((-.70, .70), 1):
         slot = f'slot_{i}'
@@ -169,15 +173,15 @@ def stations(world, assets):
 def vehicles(world, assets):
     base = world.find("model[@name='carrier']/link[@name='base_link']")
     paint(base, {'cart_chassis_visual': PANEL, 'tray_support_visual': GRAPHITE,
-                 'tray_deck_visual': GRAPHITE, 'lidar_housing': BLACK})
+                 'tray_deck_visual': GRAPHITE, 'flat_bed_visual': STEEL,
+                 'lidar_housing': BLACK})
     for side in (-1, 1):
         cuboid(base, f'side_panel_{side}', (.018, side*.482, .156), (.460, .010, .099), GRAPHITE)
         graphic(base, f'carrier_plate_{side}', (.018, side*.488, .157), (.275, .0917),
                 assets/'carrier.png', FRONT if side < 0 else (math.pi/2, 0, math.pi))
         cuboid(base, f'tray_fascia_{side}', (0, side*.51, .574), (.65, .004, .018), STEEL)
-    for name, lateral in BAY_LATERAL.items():
-        graphic(base, f'{name}_marking', (-.204, lateral, .611), (.130, .0433),
-                assets/f'{name}.png', (0, 0, math.pi/2))
+    # Subtle placement zone corner border on the flat guide-free deck.
+    cuboid(base, 'deck_pad_visual', (.105, 0.0, .6105), (.32, .44, .001), GRAPHITE)
 
     for name in CARTRIDGE_MODELS:
         pack = world.find(f"model[@name='{name}']/link")

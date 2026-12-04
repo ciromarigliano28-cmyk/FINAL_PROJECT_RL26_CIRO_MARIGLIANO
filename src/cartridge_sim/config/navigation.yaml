@@ -11,7 +11,7 @@ planner_server:
     planner_plugins: [GridBased]
     GridBased:
       plugin: nav2_navfn_planner/NavfnPlanner
-      tolerance: 0.15
+      tolerance: 0.30
       allow_unknown: false
 
 controller_server:
@@ -25,36 +25,36 @@ controller_server:
     goal_checker_plugins: [goal_checker]
     goal_checker:
       plugin: nav2_controller::SimpleGoalChecker
-      xy_goal_tolerance: 0.20
-      yaw_goal_tolerance: 0.20
+      xy_goal_tolerance: 0.22
+      yaw_goal_tolerance: 0.22
     controller_plugins: [FollowPath]
     FollowPath:
       plugin: dwb_core::DWBLocalPlanner
       min_vel_x: 0.0
-      max_vel_x: 0.20
+      max_vel_x: 0.25
       min_vel_y: 0.0
       max_vel_y: 0.0
-      max_vel_theta: 0.45
+      max_vel_theta: 0.55
       min_speed_xy: 0.0
-      max_speed_xy: 0.20
+      max_speed_xy: 0.25
       min_speed_theta: 0.0
-      acc_lim_x: 0.45
+      acc_lim_x: 0.50
       acc_lim_y: 0.0
-      acc_lim_theta: 0.8
-      decel_lim_x: -0.45
+      acc_lim_theta: 0.90
+      decel_lim_x: -0.85
       decel_lim_y: 0.0
-      decel_lim_theta: -0.8
-      vx_samples: 12
+      decel_lim_theta: -1.2
+      vx_samples: 14
       vy_samples: 1
-      vtheta_samples: 20
-      sim_time: 1.6
-      xy_goal_tolerance: 0.20
+      vtheta_samples: 24
+      sim_time: 1.4
+      xy_goal_tolerance: 0.22
       trans_stopped_velocity: 0.03
       critics: [RotateToGoal, Oscillation, ObstacleFootprint, PathAlign, GoalAlign, PathDist, GoalDist]
-      ObstacleFootprint.scale: 0.05
-      PathAlign.scale: 24.0
+      ObstacleFootprint.scale: 0.15
+      PathAlign.scale: 32.0
       GoalAlign.scale: 16.0
-      PathDist.scale: 24.0
+      PathDist.scale: 32.0
       GoalDist.scale: 16.0
       RotateToGoal.scale: 24.0
 
@@ -74,7 +74,8 @@ global_costmap:
         map_subscribe_transient_local: true
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        inflation_radius: 0.70
+        inflation_radius: 0.78
+        cost_scaling_factor: 4.0
 
 local_costmap:
   local_costmap:
@@ -106,7 +107,8 @@ local_costmap:
           raytrace_max_range: 3.0
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        inflation_radius: 0.70
+        inflation_radius: 0.78
+        cost_scaling_factor: 4.0
 
 smoother_server:
   ros__parameters:
@@ -120,9 +122,9 @@ behavior_server:
     use_sim_time: true
     global_frame: map
     robot_base_frame: base_link
-    max_rotational_vel: 0.45
-    min_rotational_vel: 0.15
-    rotational_acc_lim: 0.8
+    max_rotational_vel: 0.55
+    min_rotational_vel: 0.16
+    rotational_acc_lim: 1.0
 
 waypoint_follower:
   ros__parameters:
@@ -137,7 +139,7 @@ velocity_smoother:
     use_sim_time: true
     feedback: OPEN_LOOP
     odom_topic: /carrier/odom
-    max_velocity: [0.20, 0.0, 0.45]
-    min_velocity: [-0.12, 0.0, -0.45]
-    max_accel: [0.45, 0.0, 0.8]
-    max_decel: [-0.45, 0.0, -0.8]
+    max_velocity: [0.25, 0.0, 0.55]
+    min_velocity: [-0.18, 0.0, -0.55]
+    max_accel: [0.50, 0.0, 0.90]
+    max_decel: [-0.85, 0.0, -1.2]

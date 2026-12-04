@@ -13,11 +13,15 @@ find_package(builtin_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/CartesianState.msg"
+  "msg/CartesianServoTarget.msg"
+  "msg/CollabCarrierState.msg"
+  "msg/CollabArmStatus.msg"
   "srv/SetPayload.srv"
   "srv/MoveCartesian.srv"
   "srv/CartesianStatus.srv"
   "action/ExchangeCartridges.action"
-  DEPENDENCIES geometry_msgs builtin_interfaces
+  DEPENDENCIES std_msgs geometry_msgs builtin_interfaces
 )
 ament_python_install_package(cartridge_cycle)
 ament_export_dependencies(rosidl_default_runtime)

@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from cartridge_cycle.layout import HALF_CART, HANDLE_OFFSET, carrier_seats, wrap
+from cartridge_cycle.layout import BAY_FORWARD, HALF_CART, HANDLE_OFFSET, carrier_seats, wrap
 
 
 def rotation(q):
@@ -56,13 +56,16 @@ CORNERS = np.array([(x, y, 0.) for x in (-HALF_CART[0], HALF_CART[0])
                     for y in (-HALF_CART[1], HALF_CART[1])])
 
 
-def measured_carrier_seat(carrier, name):
+def measured_carrier_seat(carrier, name='bay'):
     seat = carrier_seats(0.0, 0.0, 0.0)[name]
     x, y, z = carrier.p + carrier.r @ [seat.x, seat.y, seat.z]
-    # The long axis of each bay is the carrier's lateral axis.
+    aim_p = carrier.p + carrier.r @ [BAY_FORWARD, 0.0, seat.z]
+    # The preferred cartridge long axis is across the carrier's travel direction.
     axes = np.column_stack((carrier.r[:, 1], -carrier.r[:, 0], carrier.r[:, 2]))
-    return replace(seat, x=x, y=y, z=z, yaw=math.atan2(axes[1, 0], axes[0, 0]),
-                   lip=z + (seat.lip - seat.z), basis=axes)
+    return replace(seat, x=float(x), y=float(y), z=float(z),
+                   yaw=math.atan2(axes[1, 0], axes[0, 0]),
+                   lip=float(z + (seat.lip - seat.z)),
+                   aim=(float(aim_p[0]), float(aim_p[1])), basis=axes)
 
 
 def footprint(body, seat):
@@ -78,7 +81,9 @@ def footprint(body, seat):
 
 def on_seat(body, seat):
     margin, low, high = footprint(body, seat)
-    return margin >= -0.003 and -0.004 <= low <= 0.004 and high <= 0.008
+    min_margin = -0.020 if seat.open_surface else -0.008
+    max_high = 0.018 if seat.open_surface else 0.014
+    return margin >= min_margin and -0.006 <= low <= 0.008 and high <= max_high
 
 
 def axis_error(yaw, reference):

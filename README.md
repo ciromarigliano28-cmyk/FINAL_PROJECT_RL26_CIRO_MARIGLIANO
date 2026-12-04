@@ -1,14 +1,23 @@
 # Collaborative Cartridge Replacement
 
-A mobile carrier shuttles cartridges between a machine and a charging station.
-At the machine, a fixed KUKA iiwa exchanges the spent cartridge for a charged
-one. A second KUKA reloads the carrier at the charger. The single-station trial
-isolates removal of the spent cartridge and its deposit in the carrier.
+A mobile carrier shuttles battery cartridges continuously between a **machine**
+and a **charging station**, collaborating with two fixed **KUKA iiwa** robotic arms:
 
-The project uses ROS 2 Humble and Gazebo Fortress in Docker. Nav2 handles the
-approach around the island. RGB vision guides the final docking using the
-pedestal's asymmetric ribs. The deposit uses Gazebo pose feedback to measure
-cartridge clearance and handle disengagement.
+1. **Machine station (`kuka_1`):** The carrier brings a charged cartridge (cyan)
+   on its flat deck. `kuka_1` moves it onto an open staging buffer beside the
+   machine, loads the spent cartridge (orange) from the machine onto the carrier,
+   and installs the fresh cartridge from the buffer into the machine.
+2. **Charging station (`kuka_2`):** The carrier delivers the spent cartridge.
+   `kuka_2` places it into the empty charging slot and loads a charged cartridge
+   from the other slot back onto the carrier.
+3. **Continuous loop:** The carrier returns to the machine and the cycle repeats.
+   Overhead RGB cameras at each station check cartridge charge colors (cyan vs
+   orange) without markers.
+
+The project runs on **ROS 2 Humble** and **Gazebo Fortress** inside Docker.
+Nav2 handles autonomous navigation around the central island, and the main launch
+file lets you choose between two operating modes: **visual docking** (`docking`)
+or **on-the-fly curved handover** (`flyby`).
 
 ## Setup
 
@@ -24,25 +33,22 @@ cd collaborative_cartridge_replacement/ros2_docker
 ./docker_run_container.sh collaborative_cartridge_replacement collaborative_cartridge_replacement_sim Desktop/collaborative_cartridge_replacement/src
 ```
 
-The last argument is relative to the host home directory. The script mounts
-that folder at `/home/user/ros2_ws/src`. It should contain `cartridge_sim` and
-`ros2_iiwa_description`, whose ROS package name is `iiwa_description`.
+The last argument is relative to the host home directory and mounts `src` at
+`/home/user/ros2_ws/src` (containing `cartridge_sim` and `ros2_iiwa_description`).
+Append `--headless` if you want to start the container without X11 display forwarding.
 
-Inside the container:
+Inside the container, build and source the workspace once:
 
 ```bash
 cd ~/ros2_ws
 source /opt/ros/humble/setup.bash
 export ROS_DOMAIN_ID=42
 export IGN_PARTITION=cartridge_docking_ciro
-colcon build --symlink-install --packages-up-to cartridge_sim &&
+colcon build --symlink-install --packages-up-to cartridge_sim --cmake-args -DCMAKE_BUILD_TYPE=Release &&
 source install/setup.bash
 ```
 
-Both packages must build successfully. `--packages-up-to` includes the iiwa
-model dependency, which is needed in a new container.
-
-To open another shell, run this **on the host**:
+To open another shell inside the running container, run this **on the host**:
 
 ```bash
 cd ~/Desktop/collaborative_cartridge_replacement/ros2_docker
@@ -59,79 +65,98 @@ export ROS_DOMAIN_ID=42
 export IGN_PARTITION=cartridge_docking_ciro
 ```
 
-If you chose a different container name in the wizard, use that name with
-`docker_connect.sh`. The run script removes the container when its main shell
-exits. Source edits persist through the mount; build files and `/tmp` logs
-belong to the container. Keep its main shell open between tests.
+The run script removes the container when its main shell exits. Source edits
+persist on the host; build files and `/tmp` logs stay inside the container, so
+keep the main shell open between runs.
 
 ## Run the two-station cycle
 
-Inside the container, after building and sourcing the workspace:
+Inside the container, after building and sourcing the workspace, choose one of
+the two modes via `exchange_mode`:
+
+### Mode 1 — Visual docking (`exchange_mode:=docking`, default)
+
+The carrier navigates to each station with Nav2, aligns to the pedestal using
+its front RGB camera (markerless visual docking), and holds still during the
+exchange. While the carrier is docking, the KUKA arm tracks the approaching
+cartridge in real time so it is already positioned above the handle as soon as
+the carrier stops.
 
 ```bash
 set -o pipefail
-ros2 launch cartridge_sim industrial_cycle.launch.py max_cycles:=0 rviz:=true \
+ros2 launch cartridge_sim industrial_cycle.launch.py \
+  exchange_mode:=docking max_cycles:=0 rviz:=true \
   2>&1 | tee /tmp/cartridge_industrial.log
 ```
 
-The industrial cycle loads `maps/industrial_slam.yaml` by default, using the
-LiDAR map acquired with SLAM Toolbox. The map YAML also records
-`world_from_map: [-3.0, 0.15, 0.0]`, the planar calibration for this acquisition
-started at the carrier spawn. The launch publishes that fixed transform; the
-mission transforms its initial pose and station goals into the saved map frame.
-A new mapping session requires checking this calibration.
+### Mode 2 — Collaborative fly-by (`exchange_mode:=flyby`)
 
-Continuous operation is the default. After each recharge, the carrier undocks
-and returns to the machine with the charged cartridge. Press Ctrl+C to stop the
-launch. Use `rviz:=false` for a run without RViz.
-
-Gazebo shows a battery exchange workcell with two marked stations and a pack
-diagnostics bench on the central island. The battery fronts show charge state
-in cyan or orange. The station cameras locate the magenta guides on the carrier
-and at each fixture.
-
-RViz shows the map and Nav2 path, the pedestal ribs from the
-carrier camera, and the bay and slot detections from both overhead cameras.
-Each preview shows `VISION ON` during detection and keeps the last frame
-marked `VISION OFF` after that phase.
-
-At the charger, the carrier turns toward the ribs before moving forward.
-`Charger reference locked in odometry` marks the handoff from the camera
-to the approach tracked in odometry.
-
-The first consumption timer is 90 simulated seconds from stable insertion in
-the machine. Later timers use the measured return time. Set `consume_seconds`
-or `recharge_seconds` to a positive value to use a fixed interval in simulated
-seconds. The carrier and arm motion scales both default to `1.75` for this launch.
-
-### Reproduce one full cycle
-
-From a fresh launch, run one machine exchange and one charger exchange.
+Visual docking is skipped. Nav2 drives the carrier to the entry of a curved
+corridor near the station; from there, the carrier follows a smooth curve while
+exchanging live state and speed commands with the KUKA arm. The arm picks up the
+cartridge **on the fly** as the carrier curves into reach, performs the station
+swap, deposits the replacement cartridge **on the fly** onto the moving flat deck,
+and immediately clears the carrier to curve away in parallel while the arm
+finishes its last transfer.
 
 ```bash
 set -o pipefail
-ros2 launch cartridge_sim industrial_cycle.launch.py max_cycles:=1 rviz:=true \
+ros2 launch cartridge_sim industrial_cycle.launch.py \
+  exchange_mode:=flyby max_cycles:=0 rviz:=true \
+  2>&1 | tee /tmp/cartridge_flyby.log
+```
+
+### What you see in Gazebo and RViz
+
+- **Gazebo** shows the workshop with the central island, the machine with its
+  open staging buffer, the two-slot charging station, the flat-deck mobile
+  carrier, and both KUKA iiwa arms. Cartridge front panels glow **cyan** when
+  charged and **orange** when spent.
+- **RViz** shows the saved SLAM map (`maps/industrial_slam.yaml`), the Nav2
+  planned path, the overhead camera detections at both stations, and (in
+  `docking` mode) the front docking camera overlay. Each overlay displays
+  `VISION ON` during detection and keeps the last frame marked `VISION OFF`
+  afterwards.
+
+Continuous operation (`max_cycles:=0`) is the default. Press `Ctrl+C` to stop
+the simulation. Add `rviz:=false` to run without RViz, or `rviz:=false gz_args:="-r -s"`
+for a headless run.
+
+### Run a bounded test (1 or 2 cycles)
+
+To run a fixed number of full cycles instead of looping continuously, pass
+`max_cycles:=1` (or `max_cycles:=2`) with either `docking` or `flyby`:
+
+```bash
+set -o pipefail
+ros2 launch cartridge_sim industrial_cycle.launch.py \
+  exchange_mode:=flyby max_cycles:=1 rviz:=true \
   2>&1 | tee /tmp/cartridge_industrial_trial.log
 ```
 
-1. Verify docking at the machine. The arm moves the spent cartridge to the
-   carrier and installs a charged one. Look for `SWAP_COMPLETED`.
-2. Verify docking at the charger. The second arm places the spent cartridge in
-   a free slot and loads the carrier with a charged one. Look for
-   `RECHARGE_COMPLETED`.
-3. `CYCLE_COMPLETED cycle=1` and `TRIAL_COMPLETED cycle=1` mark the end of the
-   bounded run. Use Ctrl+C to close the launch.
+Expected sequence in the terminal:
 
-Set `max_cycles:=2` to check the automatic return and the next exchange.
-`NAVIGATING cycle=2 machine` marks the return leg. To follow the state from a
-second prepared container shell, run the following command.
+1. At the machine: `READY_FOR_SWAP` → `SWAP_COMPLETED` (spent cartridge loaded
+   onto the carrier, fresh cartridge installed in the machine).
+2. At the charger: `READY_FOR_RECHARGE` → `RECHARGE_COMPLETED` (spent cartridge
+   placed in the free slot, charged cartridge loaded onto the carrier).
+3. `CYCLE_COMPLETED cycle=1` and `TRIAL_COMPLETED cycle=1` confirm the run
+   finished cleanly. Press `Ctrl+C` to close the launch.
+
+To monitor the mission state or live robot-to-robot collaboration from a second
+prepared container shell:
 
 ```bash
+# High-level mission state
 ros2 topic echo /cycle/state --qos-durability transient_local
+
+# Real-time collaboration status from KUKA 1 and from the carrier
+ros2 topic echo /kuka_1/collab/status
+ros2 topic echo /carrier/collab/state
 ```
 
-A `FAULT` message names the stage that stopped the sequence. Open the saved log
-to find the preceding motion, vision or grasp check.
+If something stops unexpectedly, a `FAULT` message prints the stage that halted
+the sequence; inspect the saved log in `/tmp/` for details.
 
 ## Update the industrial SLAM map
 
@@ -157,7 +182,8 @@ ros2 run nav2_map_server map_saver_cli \
 ```
 
 Saving replaces the YAML metadata. Check and restore the acquisition-specific
-`world_from_map` calibration described above before running the cycle.
+`world_from_map` calibration (`world_from_map: [-3.0, 0.15, 0.0]` in
+`maps/industrial_slam.yaml`) before running the cycle.
 Stop the mapping launch before starting the automatic mission. Rebuild and
 source the workspace to install the saved map. The normal industrial launch
 loads it automatically; `map:=/absolute/path/map.yaml` selects another map.
@@ -592,9 +618,10 @@ transforms. Local docking uses the camera.
 
 | File under `src/cartridge_sim` | Purpose |
 | --- | --- |
-| `launch/industrial_cycle.launch.py` | Two-station simulation, navigation, perception and RViz. |
-| `scripts/industrial_cycle.py` | Carrier routes, docking and the continuous exchange sequence. |
-| `scripts/station_exchange.py` | Pick, transfer and deposit at either station. |
+| `launch/industrial_cycle.launch.py` | Two-station simulation (`docking` and `flyby` modes), navigation, perception and RViz. |
+| `scripts/industrial_cycle.py` | Carrier routes, docking, curved fly-by pass and the continuous exchange sequence. |
+| `scripts/station_exchange.py` | Pick, transfer, real-time tracking and on-the-fly deposit at either station. |
+| `msg/`, `srv/`, `action/` | Custom ROS 2 interfaces for real-time collaboration, Cartesian servoing and station exchanges. |
 | `cartridge_cycle/` | Workshop generation, cartridge timers, pose feedback and vision. |
 | `config/industrial_cycle.rviz` | Live map and the three camera overlays. |
 | `launch/cooperative_pickup_trial.launch.py` | Single-station trial. |

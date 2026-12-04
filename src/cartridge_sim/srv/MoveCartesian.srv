@@ -12,4 +12,5 @@ bool measured_start
 bool accepted
 # True only for a temporary rejection before motion admission.
 bool retryable
+uint64 revision
 string message
