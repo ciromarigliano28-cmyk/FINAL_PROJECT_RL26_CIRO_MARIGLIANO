@@ -199,7 +199,7 @@ def generate_launch_description():
                         'flyby: no docking, curved pass with real-time on-the-fly handover.'),
         DeclareLaunchArgument('rapid_cycle', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('physics_step', default_value='0.01', choices=['0.005', '0.01']),
-        DeclareLaunchArgument('real_time_factor', default_value='2.5'),
+        DeclareLaunchArgument('real_time_factor', default_value='1.0'),
         DeclareLaunchArgument('mapping', default_value='false', choices=['true', 'false'],
                               description='Map the industrial scene with SLAM and manual driving.'),
         DeclareLaunchArgument(

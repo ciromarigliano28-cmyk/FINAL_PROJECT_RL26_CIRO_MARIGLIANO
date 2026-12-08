@@ -26,7 +26,7 @@ class VisionOverlay:
 
     def wants_frame(self, header):
         return self.publisher.get_subscription_count() and (
-            self.last is None or stamp_ns(header.stamp) - stamp_ns(self.last[1].stamp) >= 200_000_000)
+            self.last is None or stamp_ns(header.stamp) - stamp_ns(self.last[1].stamp) >= 50_000_000)
 
     def show(self, pixels, header, status, accepted=False):
         if max(pixels.shape[:2]) > 640:

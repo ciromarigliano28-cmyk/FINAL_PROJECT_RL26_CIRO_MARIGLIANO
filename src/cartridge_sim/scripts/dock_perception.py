@@ -33,7 +33,8 @@ def detect_ribs(image):
         for index, contour in enumerate(contours):
             if hierarchy[0, index, 3] != parent:
                 continue
-            if cv2.contourArea(contour) < 20:
+            area = cv2.contourArea(contour)
+            if area < 20:
                 continue
             perimeter = cv2.arcLength(contour, True)
             corners = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
@@ -41,7 +42,13 @@ def detect_ribs(image):
                 # Close views can expose a thin side face on the rib silhouette.
                 corners = cv2.approxPolyDP(contour, 0.035 * perimeter, True)
             if len(corners) != 4 or not cv2.isContourConvex(corners):
-                continue
+                # Quantized 1-px corners on narrow ribs can yield 5-6 vertices;
+                # accept a fitted rotated rectangle when rectangularity is high.
+                rect = cv2.minAreaRect(contour)
+                rw, rh = rect[1]
+                if rw <= 0 or rh <= 0 or area / (rw * rh) < 0.78:
+                    continue
+                corners = cv2.boxPoints(rect).astype(np.float32)
             _, _, width, height = cv2.boundingRect(corners)
             if height < 2 * width:
                 continue
@@ -240,6 +247,10 @@ def main():
                             accepted = True
                             upright = self.make_pose(msg.header, rotation, translation)
                             self.publish_exchange_goal(upright, rotation, translation)
+                            if debug:
+                                gx, gy, gyaw = exchange_goal(rotation, translation, self.standoff)
+                                status = (f'SERVO dx={gx:+.2f}m dy={gy:+.2f}m '
+                                          f'yaw={np.degrees(gyaw):+.1f}deg RMS={rms:.2f}px')
                             if self.compare and pose is not None:
                                 pair = PoseArray(header=msg.header, poses=[pose.pose, upright.pose])
                                 self.comparison.publish(pair)
@@ -248,10 +259,16 @@ def main():
                         if debug and np.isfinite(rms):
                             projected, _ = cv2.projectPoints(
                                 OBJECT_POINTS, rotation, translation, intrinsics, distortion)
-                            for u, v in projected.reshape(-1, 2).round().astype(int):
+                            pts_2d = projected.reshape(-1, 2)
+                            for u, v in pts_2d.round().astype(int):
                                 cv2.circle(preview, (int(u), int(v)), 3, (30, 185, 255), -1, cv2.LINE_AA)
-            if self.goal.get_subscription_count() and (
-                    'Upright:' not in status or status.endswith('(upright rejected)')):
+                            cx, cy = int(round(pts_2d[:, 0].mean())), int(round(pts_2d[:, 1].mean()))
+                            cv2.drawMarker(preview, (cx, cy), (80, 255, 140),
+                                           cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
+                            mid_x = preview.shape[1] // 2
+                            cv2.line(preview, (mid_x, 0), (mid_x, preview.shape[0]),
+                                     (210, 210, 210), 1, cv2.LINE_AA)
+            if self.goal.get_subscription_count() and not accepted:
                 if status != 'Pedestal not detected':
                     self.get_logger().info(status, throttle_duration_sec=1.0)
             missing = status == 'Pedestal not detected'

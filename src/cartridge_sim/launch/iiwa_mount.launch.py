@@ -65,6 +65,7 @@ def mount_arm(context):
                 "' == 'effort' else 'arm_trajectory_controller'",
             ]),
             '-c', controller_manager, '--controller-manager-timeout', '30',
+            '--service-call-timeout', '4',
         ],
         condition=IfCondition(value('start_controllers')),
         output='screen',
@@ -99,7 +100,7 @@ def mount_arm(context):
         namespace=namespace,
         arguments=[
             'gripper_controller', '-c', controller_manager,
-            '--controller-manager-timeout', '30',
+            '--controller-manager-timeout', '30', '--service-call-timeout', '4',
         ],
         condition=IfCondition(value('open_gripper')),
         output='screen',
@@ -112,6 +113,7 @@ def mount_arm(context):
         arguments=[
             'gripper_force_controller', '-c', controller_manager, '--inactive',
             '--param-file', controller_config, '--controller-manager-timeout', '30',
+            '--service-call-timeout', '4',
         ],
         output='screen',
     )

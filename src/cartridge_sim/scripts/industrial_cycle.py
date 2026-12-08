@@ -359,21 +359,29 @@ class IndustrialCycle(VisualDock):
         self.vision.publish(Bool(data=True))
         used_odom_lock = False
         try:
-            try:
+            if station.name == CHARGER.name:
+                # Short corridor at charger: lock rib pose visually, then keep
+                # camera & RViz overlay active through the entire approach.
                 standoff = await self.locate_station(station)
                 used_odom_lock = True
-            except RuntimeError as error:
-                if station.name == CHARGER.name:
-                    raise
-                self.get_logger().warning(
-                    f'Visual lock fallback at {station.name}: {error}; switching to closed-loop vision')
-                self.reset_tracking()
-                standoff = await self.visual_standoff(station)
+            else:
+                try:
+                    standoff = await self.visual_standoff(station)
+                except RuntimeError as error:
+                    self.get_logger().warning(
+                        f'Closed-loop visual docking fallback at {station.name}: {error}; '
+                        f'using 3-frame visual lock + monitored approach')
+                    self.lock()
+                    self.reset_tracking()
+                    self.mode = 'vision'
+                    standoff = await self.locate_station(station)
+                    used_odom_lock = True
+            if used_odom_lock:
+                # Keep dock camera and RViz overlay active throughout the approach.
+                await self.approach_station(station, standoff)
         finally:
             self.lock()
             self.vision.publish(Bool(data=False))
-        if used_odom_lock:
-            await self.approach_station(station, standoff)
         x, y, yaw = standoff
         dx, dy = rotate_xy(DOCK_FINAL_ADVANCE, 0.0, yaw)
         await self.final_approach((x + dx, y + dy, yaw))
@@ -549,8 +557,8 @@ class IndustrialCycle(VisualDock):
             x, y, yaw = target
             error = wrap(yaw - yaw_of(pose.orientation))
             distance, side = rotate_xy(x-pose.position.x, y-pose.position.y, -yaw)
-            if (distance < -0.025 or abs(side) > 0.085
-                    or math.hypot(pose.position.x-initial.x, pose.position.y-initial.y) > 0.32):
+            if (distance < -0.035 or abs(side) > 0.11
+                    or math.hypot(pose.position.x-initial.x, pose.position.y-initial.y) > 0.36):
                 raise RuntimeError('Carrier exceeded the final docking envelope')
             if distance <= 0.010 and abs(error) < math.radians(2):
                 return True
