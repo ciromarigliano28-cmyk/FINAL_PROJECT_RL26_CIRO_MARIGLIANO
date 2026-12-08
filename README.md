@@ -158,6 +158,7 @@ ros2 topic echo /carrier/collab/state
 If something stops unexpectedly, a `FAULT` message prints the stage that halted
 the sequence; inspect the saved log in `/tmp/` for details.
 
+## Old stuff to check each subsystem (to try it and validate it before putting all together!)
 ## Update the industrial SLAM map
 
 Start the final scene in mapping mode:
@@ -578,68 +579,3 @@ ros2 topic echo /iiwa/joint_state_broadcaster/joint_states --once
 
 `success: false` is expected while a motion is still settling. The correction
 topic publishes only when a new adjustment is needed.
-
-## How the deposit is checked
-
-The monitor measures the cartridge against the four bay edges. It centers the
-load, descends in steps of at most 5 mm, then opens the fingers with measured
-outward force. Each finger reaches −16 mm, giving 72 mm between the hook tips.
-If the handle is still caught, small horizontal corrections create clearance.
-The arm then withdraws 80 mm from its measured release pose.
-
-The main checks are:
-
-- Before descent, at least 14 mm front/rear margins, 2 mm lateral margins
-  and 5 mm height above the lips.
-- During descent, fresh poses and measured progress toward the floor.
-- Before withdrawal, open fingers, supported cartridge and at least 2 mm
-  handle-to-hook clearance. Disengagement uses up to three 8 mm corrections.
-- During withdrawal, the cartridge must stay in the bay and on its support.
-  Supported contact allows up to 0.1 mm simulated outline penetration.
-- After withdrawal, all base corners must be within −3 to +5 mm of the floor
-  and stable within 1 mm for one simulated second.
-
-`Placement PASS` requires all these stages. Margin logs use millimetres; ROS
-translations and finger positions use metres. The bay floor is at carrier
-Z = 0.61 m and its lip top at 0.65 m. A negative `clearance above lip` is normal
-once the cartridge enters the bay.
-
-The arm may hold a static target error under load. Placement uses the measured
-cartridge geometry to correct it. After release, `relative drift` increases
-because the TCP moves away from the stationary handle.
-
-The single-station trial uses ROS actions for navigation and gripper
-trajectories, with topics and Trigger services for arm coordination. The
-two-station cycle uses `ExchangeCartridges` actions and Cartesian motion
-services. Manipulation feedback comes from synchronized Gazebo poses and TCP
-transforms. Local docking uses the camera.
-
-## Files to read
-
-| File under `src/cartridge_sim` | Purpose |
-| --- | --- |
-| `launch/industrial_cycle.launch.py` | Two-station simulation (`docking` and `flyby` modes), navigation, perception and RViz. |
-| `scripts/industrial_cycle.py` | Carrier routes, docking, curved fly-by pass and the continuous exchange sequence. |
-| `scripts/station_exchange.py` | Pick, transfer, real-time tracking and on-the-fly deposit at either station. |
-| `msg/`, `srv/`, `action/` | Custom ROS 2 interfaces for real-time collaboration, Cartesian servoing and station exchanges. |
-| `cartridge_cycle/` | Workshop generation, cartridge timers, pose feedback and vision. |
-| `config/industrial_cycle.rviz` | Live map and the three camera overlays. |
-| `launch/cooperative_pickup_trial.launch.py` | Single-station trial. |
-| `scripts/measure_extraction.py` | Stage sequence, geometry checks, release and disengagement. |
-| `src/iiwa_effort_hold.cpp` | KDL paths, stage services and effort control. |
-| `scripts/dock_trial.py`, `visual_dock.py` | Navigation, docking, recovery and carrier readiness. |
-| `scripts/dock_perception.py`, `check_dock_pose.py` | Visual pose estimation and comparison with Gazebo. |
-| `urdf/workshop_iiwa.urdf.xacro` | Arm mount and gripper geometry. |
-| `scripts/navigation_wait.py`, `docking_timing.py` | Simulated-time deadlines and visual-target freshness. |
-| `config/dock_camera_bridge.yaml` | Lazy carrier image delivery. |
-| `config/iiwa_mount_controllers.yaml` | Controller interfaces and gains. |
-| `worlds/workshop.sdf` | Workshop, machine, carrier and cartridges. |
-
-If something stops, keep the log and check the last completed stage. A missing
-`iiwa_description/package.sh` means the workspace dependency needs building.
-Missing targets usually require checking TF, timestamps and camera visibility.
-After changing Xacro or SDF, restart Gazebo; rebuild C++ and newly installed
-files. Check `/clock` has one publisher if simulation time jumps backwards.
-
-The integrated cycle was validated in the development container. A complete
-fresh-host installation and image rebuild remain to be checked.
